@@ -10,7 +10,7 @@ export interface ModelInfo {
 export interface ProviderConfig {
   anthropic?: { apiKey: string; baseUrl?: string; extraBody?: Record<string, any> };
   gemini?: { apiKey: string; baseUrl?: string; extraBody?: Record<string, any> };
-  ollama?: { baseUrl?: string; extraBody?: Record<string, any> }; // default: http://localhost:11434
+  ollama?: { baseUrl?: string; apiKey?: string; extraBody?: Record<string, any> }; // default: http://localhost:11434
   omlx?: { apiKey: string; baseUrl?: string; extraBody?: Record<string, any> };
   openai?: { apiKey: string; baseUrl?: string; extraBody?: Record<string, any> };
   opencode?: { apiKey: string; baseUrl?: string; extraBody?: Record<string, any> };

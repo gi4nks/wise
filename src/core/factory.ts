@@ -51,7 +51,7 @@ export async function listModels(
         }
         break;
       case 'ollama':
-        models = await listOllamaModels(config.ollama?.baseUrl, options);
+        models = await listOllamaModels(config.ollama?.baseUrl, options, config.ollama?.apiKey);
         break;
       case 'openai':
         if (config.openai?.apiKey) {
@@ -122,7 +122,7 @@ export function createAIModel(
       }
       return createGeminiClient(config.gemini.apiKey, config.gemini.baseUrl)(modelId);
     case 'ollama':
-      return createOllamaClient(config.ollama?.baseUrl)(modelId, {
+      return createOllamaClient(config.ollama?.baseUrl, config.ollama?.apiKey)(modelId, {
         // `think` is caller-controlled via extraBody (e.g. {think:false} for
         // agentic calls that must reply fast). Omitting it keeps the model's
         // hidden thinking channel: `content` stays clean prose and reasoning

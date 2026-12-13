@@ -21,4 +21,27 @@ export default defineConfig([
     external: ['react', 'react-dom'],
     outDir: 'dist/react',
   },
+  {
+    entry: {
+      index: 'src/gateway/index.ts',
+    },
+    format: ['cjs', 'esm'],
+    dts: true,
+    outDir: 'dist/gateway',
+  },
+  {
+    entry: {
+      index: 'src/gateway/server-entry.ts',
+    },
+    format: ['cjs', 'esm'],
+    dts: true,
+    outDir: 'dist/gateway-server',
+  },
+  {
+    entry: {
+      cli: 'src/cli.ts',
+    },
+    format: ['cjs'],
+    dts: false,
+  },
 ]);

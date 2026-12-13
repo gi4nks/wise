@@ -3,11 +3,13 @@ import { ModelInfo, ListModelsOptions } from '../types';
 
 export async function listOllamaModels(
   baseUrl: string = 'http://localhost:11434',
-  options?: ListModelsOptions
+  options?: ListModelsOptions,
+  apiKey?: string,
 ): Promise<ModelInfo[]> {
   try {
     const response = await fetch(`${baseUrl}/api/tags`, {
       signal: options?.signal,
+      ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
     });
 
     if (!response.ok) {
@@ -27,8 +29,9 @@ export async function listOllamaModels(
   }
 }
 
-export function createOllamaClient(baseUrl: string = 'http://localhost:11434') {
+export function createOllamaClient(baseUrl: string = 'http://localhost:11434', apiKey?: string) {
   return createOllama({
     baseURL: baseUrl,
+    ...(apiKey ? { apiKey } : {}),
   });
 }

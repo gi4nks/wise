@@ -1,3 +1,10 @@
+# Unreleased
+
+### Features
+
+* add app-token-scoped Wise gateway route discovery helper
+* support optional bearer API keys for Ollama model listing and inference
+
 # [2.1.0](https://github.com/gi4nks/wise/compare/v2.0.0...v2.1.0) (2026-10-06)
 
 
