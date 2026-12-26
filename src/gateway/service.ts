@@ -1,9 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { WiseCredentialStore, type CredentialStore } from './credential-store.js';
 import {
-  appCanUseRoute,
-  appRoutes,
-  hasAppToken,
+  hashAppToken,
   loadWiseConfigSnapshot,
   sameWiseConfigStat,
   statWiseConfig,
@@ -11,46 +9,91 @@ import {
   wiseConfigPath,
   type WiseConfigSnapshot,
 } from './config.js';
+import { WiseGatewayError, WisePayloadTooLargeError } from './errors.js';
 import {
-  createWiseGatewayHandler,
+  assertWiseEgressAllowed,
+  createStrictWiseGatewayHandler,
   WiseCredentialUnavailableError,
   type WiseGatewayRoute,
 } from './index.js';
+
+const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+const UNRESTRICTED_EGRESS = { httpsOnly: false, allowLoopback: true, allowPrivateHosts: true } as const;
 
 function readRequestBody(request: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    let exceeded = false;
     request.on('data', (chunk: Buffer) => {
+      if (exceeded) return;
       size += chunk.length;
-      if (size > 10 * 1024 * 1024) {
-        reject(new Error('Request body exceeds 10 MiB.'));
-        request.destroy();
+      if (size > MAX_REQUEST_BODY_BYTES) {
+        exceeded = true;
+        reject(new WisePayloadTooLargeError());
+        // Drain remaining bytes so the 413 response is not lost to a forced socket teardown.
+        request.resume();
         return;
       }
       chunks.push(chunk);
     });
-    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    request.on('error', reject);
+    request.on('end', () => {
+      if (!exceeded) resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    request.on('error', (error) => {
+      if (!exceeded) reject(error);
+    });
   });
 }
 
 async function sendResponse(response: Response, target: ServerResponse): Promise<void> {
-  target.writeHead(response.status, Object.fromEntries(response.headers.entries()));
-  if (!response.body) {
-    target.end();
-    return;
-  }
-  const reader = response.body.getReader();
+  const reader = response.body?.getReader();
+  let disconnected = false;
+  const onDisconnect = () => {
+    disconnected = true;
+  };
+  target.once('close', onDisconnect);
+  target.once('error', onDisconnect);
+  const cancelUpstream = async () => {
+    if (reader) await reader.cancel().catch(() => {});
+  };
   try {
-    while (true) {
+    target.writeHead(response.status, Object.fromEntries(response.headers.entries()));
+    if (!reader) {
+      if (!disconnected) target.end();
+      return;
+    }
+    while (!disconnected) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!target.write(value)) await new Promise<void>((resolve) => target.once('drain', resolve));
+      if (disconnected) {
+        await cancelUpstream();
+        return;
+      }
+      if (!target.write(value)) {
+        await new Promise<void>((resolve) => {
+          const settle = () => {
+            target.off('drain', settle);
+            target.off('close', settle);
+            target.off('error', settle);
+            resolve();
+          };
+          target.once('drain', settle);
+          target.once('close', settle);
+          target.once('error', settle);
+        });
+      }
     }
-    target.end();
+    if (disconnected) await cancelUpstream();
+    else target.end();
+  } catch (error) {
+    await cancelUpstream();
+    throw error;
   } finally {
-    reader.releaseLock();
+    target.off('close', onDisconnect);
+    target.off('error', onDisconnect);
+    reader?.releaseLock();
   }
 }
 
@@ -106,13 +149,22 @@ export function createWiseGatewayServer(options: {
   const liveConfig = new LiveWiseConfigLoader(options.configPath ?? wiseConfigPath());
   const currentConfig = async () => (await liveConfig.current()).config;
 
-  const handle = createWiseGatewayHandler({
-    authenticate: async (token) => hasAppToken(await currentConfig(), token),
-    authorizeRoute: async (token, routeId) => appCanUseRoute(await currentConfig(), token, routeId),
-    listRoutes: async (token) => appRoutes(await currentConfig(), token),
+  const handle = createStrictWiseGatewayHandler({
+    authenticateByTokenHash: async (tokenHash) => (await liveConfig.current()).appTokensByHash.get(tokenHash),
+    authorizeRoute: async (token, routeId) => {
+      const snapshot = await liveConfig.current();
+      const appId = snapshot.appTokensByHash.get(hashAppToken(token));
+      return Boolean(appId && snapshot.config.appTokens[appId]?.routes.includes(routeId));
+    },
+    listRoutes: async (appId) => {
+      const config = await currentConfig();
+      return config.appTokens[appId]?.routes.filter((id) => Boolean(config.routes[id])) ?? [];
+    },
     resolveRoute: async (routeId): Promise<WiseGatewayRoute | undefined> => {
       const route = (await currentConfig()).routes[routeId];
       if (!route) return undefined;
+      // Re-validate the resolved upstream URL on every request against the live config's egress policy.
+      assertWiseEgressAllowed(route.baseURL, route.egress ?? UNRESTRICTED_EGRESS);
       if (route.requiresCredential === false) {
         return { baseURL: route.baseURL, model: route.model };
       }
@@ -147,14 +199,17 @@ export function createWiseGatewayServer(options: {
       });
       await sendResponse(await handle(request), outgoing);
     } catch (error) {
-      if (outgoing.headersSent) outgoing.destroy();
-      else if (error instanceof WiseConfigError) {
-        outgoing.writeHead(503, { 'content-type': 'application/json' });
-        outgoing.end(JSON.stringify({ error: { message: 'Wise gateway configuration unavailable' } }));
+      if (outgoing.headersSent) {
+        outgoing.destroy();
       } else {
-        const status = (error as Error).message.includes('10 MiB') ? 413 : 400;
+        const status = error instanceof WiseGatewayError
+          ? error.status
+          : error instanceof WiseConfigError ? 503 : 400;
+        const message = error instanceof WiseGatewayError
+          ? error.message
+          : status === 503 ? 'Wise gateway configuration unavailable' : 'Invalid request';
         outgoing.writeHead(status, { 'content-type': 'application/json' });
-        outgoing.end(JSON.stringify({ error: { message: status === 413 ? 'Request too large' : 'Invalid request' } }));
+        outgoing.end(JSON.stringify({ error: { message } }));
       }
     }
   });
@@ -172,6 +227,8 @@ export async function startWiseGateway(options: {
   configPath?: string;
   credentials?: CredentialStore;
   fetch?: typeof fetch;
+  /** Grace period for in-flight requests before remaining connections are closed on shutdown. */
+  shutdownTimeoutMs?: number;
 }) {
   const server = createWiseGatewayServer({
     configPath: options.configPath,
@@ -186,6 +243,20 @@ export async function startWiseGateway(options: {
       server.off('error', reject);
       resolve();
     });
+  });
+  const shutdown = () => {
+    const deadline = setTimeout(
+      () => server.closeAllConnections(),
+      options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
+    );
+    deadline.unref?.();
+    server.close(() => clearTimeout(deadline));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  server.once('close', () => {
+    process.off('SIGINT', shutdown);
+    process.off('SIGTERM', shutdown);
   });
   return server;
 }
