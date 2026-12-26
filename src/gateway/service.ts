@@ -1,6 +1,17 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { WiseCredentialStore, type CredentialStore } from './credential-store.js';
-import { appCanUseRoute, appRoutes, hasAppToken, readWiseConfig, type WiseGatewayConfig } from './config.js';
+import {
+  appCanUseRoute,
+  appRoutes,
+  hasAppToken,
+  loadWiseConfigSnapshot,
+  sameWiseConfigStat,
+  statWiseConfig,
+  WiseConfigError,
+  wiseConfigPath,
+  type WiseConfigSnapshot,
+  type WiseGatewayConfig,
+} from './config.js';
 import { createWiseGatewayHandler, type WiseGatewayRoute } from './index.js';
 
 function readRequestBody(request: IncomingMessage): Promise<string> {
@@ -40,18 +51,66 @@ async function sendResponse(response: Response, target: ServerResponse): Promise
   }
 }
 
+/** Immutable config snapshot cache refreshed on `(dev, ino, size, mtimeMs)` change or SIGHUP. */
+class LiveWiseConfigLoader {
+  private snapshot: WiseConfigSnapshot | null = null;
+  private pending: Promise<WiseConfigSnapshot> | undefined;
+  private dirty = false;
+
+  constructor(private readonly path: string) {}
+
+  invalidate(): void {
+    this.dirty = true;
+  }
+
+  current(): Promise<WiseConfigSnapshot> {
+    if (this.pending) return this.pending;
+    const load = this.refresh();
+    this.pending = load;
+    const clear = () => {
+      if (this.pending === load) this.pending = undefined;
+    };
+    load.then(clear, clear);
+    return load;
+  }
+
+  private async refresh(): Promise<WiseConfigSnapshot> {
+    try {
+      if (this.snapshot && !this.dirty) {
+        const currentStat = await statWiseConfig(this.path);
+        if (sameWiseConfigStat(this.snapshot.stat, currentStat)) return this.snapshot;
+      }
+      const snapshot = await loadWiseConfigSnapshot(this.path);
+      this.snapshot = snapshot;
+      this.dirty = false;
+      return snapshot;
+    } catch (error) {
+      // Fail closed: a corrupt or unreadable config must never serve a stale snapshot.
+      this.snapshot = null;
+      this.dirty = false;
+      throw error;
+    }
+  }
+}
+
 export function createWiseGatewayServer(options: {
-  config: WiseGatewayConfig;
+  /** Static config adapter; omit to reload `gateway.json` live. */
+  config?: WiseGatewayConfig;
+  configPath?: string;
   credentials?: CredentialStore;
   fetch?: typeof fetch;
 }) {
   const credentials = options.credentials ?? new WiseCredentialStore();
+  const liveConfig = options.config ? undefined : new LiveWiseConfigLoader(options.configPath ?? wiseConfigPath());
+  const currentConfig = async (): Promise<WiseGatewayConfig> =>
+    options.config ?? (await liveConfig!.current()).config;
+
   const handle = createWiseGatewayHandler({
-    authenticate: (token) => hasAppToken(options.config, token),
-    authorizeRoute: (token, routeId) => appCanUseRoute(options.config, token, routeId),
-    listRoutes: (token) => appRoutes(options.config, token),
+    authenticate: async (token) => hasAppToken(await currentConfig(), token),
+    authorizeRoute: async (token, routeId) => appCanUseRoute(await currentConfig(), token, routeId),
+    listRoutes: async (token) => appRoutes(await currentConfig(), token),
     resolveRoute: async (routeId): Promise<WiseGatewayRoute | undefined> => {
-      const route = options.config.routes[routeId];
+      const route = (await currentConfig()).routes[routeId];
       if (!route) return undefined;
       const apiKey = await credentials.get(route.provider, route.credentialAccount);
       return { baseURL: route.baseURL, model: route.model, apiKey: apiKey ?? undefined };
@@ -59,7 +118,7 @@ export function createWiseGatewayServer(options: {
     fetch: options.fetch,
   });
 
-  return createServer(async (incoming, outgoing) => {
+  const server = createServer(async (incoming, outgoing) => {
     const abortController = new AbortController();
     incoming.on('aborted', () => abortController.abort());
     outgoing.on('close', () => {
@@ -82,24 +141,40 @@ export function createWiseGatewayServer(options: {
       await sendResponse(await handle(request), outgoing);
     } catch (error) {
       if (outgoing.headersSent) outgoing.destroy();
-      else {
+      else if (error instanceof WiseConfigError) {
+        outgoing.writeHead(503, { 'content-type': 'application/json' });
+        outgoing.end(JSON.stringify({ error: { message: 'Wise gateway configuration unavailable' } }));
+      } else {
         const status = (error as Error).message.includes('10 MiB') ? 413 : 400;
         outgoing.writeHead(status, { 'content-type': 'application/json' });
         outgoing.end(JSON.stringify({ error: { message: status === 413 ? 'Request too large' : 'Invalid request' } }));
       }
     }
   });
+
+  if (liveConfig) {
+    const onSighup = () => liveConfig.invalidate();
+    process.on('SIGHUP', onSighup);
+    server.once('close', () => process.off('SIGHUP', onSighup));
+  }
+
+  return server;
 }
 
 export async function startWiseGateway(options: {
   host?: string;
   port?: number;
   config?: WiseGatewayConfig;
+  configPath?: string;
   credentials?: CredentialStore;
   fetch?: typeof fetch;
 }) {
-  const config = options.config ?? await readWiseConfig();
-  const server = createWiseGatewayServer({ config, credentials: options.credentials, fetch: options.fetch });
+  const server = createWiseGatewayServer({
+    config: options.config,
+    configPath: options.configPath,
+    credentials: options.credentials,
+    fetch: options.fetch,
+  });
   const host = options.host ?? process.env.WISE_GATEWAY_HOST ?? '127.0.0.1';
   const port = options.port ?? Number(process.env.WISE_GATEWAY_PORT ?? '3917');
   await new Promise<void>((resolve, reject) => {
