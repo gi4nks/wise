@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { LanguageModel } from 'ai';
 import {
   ProviderName,
@@ -19,14 +20,51 @@ import {
 } from './providers/opencode';
 import { listOmlxModels, createOmlxClient } from './providers/omlx';
 
+function normalizeConfigValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeConfigValue);
+  if (value && typeof value === 'object') {
+    const normalized: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      normalized[key] = normalizeConfigValue((value as Record<string, unknown>)[key]);
+    }
+    return normalized;
+  }
+  return value;
+}
+
+/** Normalized, SHA-256 key so provider API keys are never stored verbatim in the cache. */
+function modelCacheKey(provider: ProviderName, config: ProviderConfig): string {
+  const normalized = normalizeConfigValue(config[provider] ?? null);
+  const digest = createHash('sha256')
+    .update(`${provider}:${JSON.stringify(normalized)}`)
+    .digest('hex');
+  return `${provider}:${digest}`;
+}
+
+function redactSecrets(message: string, config: ProviderConfig): string {
+  let redacted = message;
+  for (const providerConfig of Object.values(config)) {
+    const apiKey = providerConfig?.apiKey;
+    if (apiKey) redacted = redacted.split(apiKey).join('[REDACTED]');
+  }
+  return redacted
+    .replace(/([?&](?:key|api_key|apikey|access_token|token)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[^\s,"']+/gi, '$1[REDACTED]');
+}
+
 export async function listModels(
   provider: ProviderName,
   config: ProviderConfig,
   options?: ListModelsOptions
 ): Promise<ModelInfo[]> {
-  const cacheKey = `${provider}:${JSON.stringify(config[provider])}`;
-  const cached = modelCache.get(cacheKey);
-  if (cached) return cached;
+  const cacheKey = modelCacheKey(provider, config);
+  try {
+    const cached = modelCache.get(cacheKey);
+    if (cached) return cached;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`Error reading model cache for ${provider}: ${redactSecrets(message, config)}`);
+  }
 
   let models: ModelInfo[] = [];
 
@@ -82,7 +120,8 @@ export async function listModels(
         break;
     }
   } catch (error) {
-    console.error(`Error listing models for ${provider}:`, error);
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`Error listing models for ${provider}: ${redactSecrets(message, config)}`);
     return [];
   }
 

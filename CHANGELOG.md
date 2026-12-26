@@ -2,8 +2,21 @@
 
 ### Features
 
-* add app-token-scoped Wise gateway route discovery helper
+* **gateway:** add app-token-scoped Wise gateway route discovery helper (`listWiseGatewayModels`) and hardened `createWiseGatewayHandler` with mandatory `authorizeRoute`, exact paths, strict `Bearer` prefix, O(1) SHA-256 app-token lookup, and opt-in per-route HTTPS/egress policies
+* **gateway:** reload `gateway.json` live on `(dev, ino, size, mtimeMs)` change or SIGHUP with deep Zod validation and fail-closed 503 on malformed config
+* **cli:** serialize config mutations via lockfile/`flock`, fsync temp file and parent directory before atomic rename, validate `--target` and gateway host/port, clean stale plists and gateway logs, and enforce a shutdown drain deadline
+* **build:** enable sourcemaps on all five tsup targets
 * support optional bearer API keys for Ollama model listing and inference
+
+### Bug Fixes
+
+* **gateway:** return local 503 when a provider credential is unavailable, re-validate resolved upstream URLs against the live egress policy per request, cap bodies at 10 MiB with typed 400/413/503 errors, and cancel upstream reads on client abort
+* **core:** hash and normalize cache keys, bound `TTLCache` with LRU eviction, and redact API keys and Bearer tokens from discovery error logs
+* **cli:** make `key status` resilient to individual keyring errors
+
+## [2.2.1] - 2026-12-26
+
+- Release v2.2.1
 
 # [2.1.0](https://github.com/gi4nks/wise/compare/v2.0.0...v2.1.0) (2026-10-06)
 
@@ -23,7 +36,7 @@
 
 ### BREAKING CHANGES
 
-* ProviderConfig discriminated union per provider type
+* ProviderConfig discriminated union per provider type (anthropic.apiKey, gemini.apiKey, ollama.baseUrl, openai.apiKey+endpoint, opencode.apiKey+baseUrl); factory API updated accordingly
 
 # [1.3.0](https://github.com/gi4nks/wise/compare/v1.2.0...v1.3.0) (2026-05-16)
 
@@ -36,20 +49,10 @@
 ### Features
 
 * **core:** implement dynamic model discovery with static fallbacks for gemini and anthropic ([c1c896b](https://github.com/gi4nks/wise/commit/c1c896b5c9b98420960358e0b83123e486e72a13))
-* v2.0.0 — OpenCode provider, ProviderKeyConfig, ProviderConfig types ([2595f4e](https://github.com/gi4nks/wise/commit/2595f4e2dc83ba63c5c683303f1dc728c155b0b0))
-
-# [2.0.0](https://github.com/gi4nks/wise/compare/v1.2.1...v2.0.0) (2026-05-16)
-
-
-### ⚠ BREAKING CHANGES
-
-* **providers:** factory API updated to support ProviderConfig discriminated union per provider type (anthropic.apiKey, gemini.apiKey, ollama.baseUrl, openai.apiKey+endpoint, opencode.apiKey+baseUrl)
-
-### Features
-
 * **opencode:** new OpenCode provider — listModels + createClient via OpenAI-compatible API
 * **react:** ProviderKeyConfig component with dynamic per-provider fields (apiKey for Anthropic/Gemini/OpenAI/OpenCode, baseUrl for Ollama/OpenCode)
 * **core:** factory now supports opencode provider name, proper ProviderConfig type narrowing
+* v2.0.0 — OpenCode provider, ProviderKeyConfig, ProviderConfig types ([2595f4e](https://github.com/gi4nks/wise/commit/2595f4e2dc83ba63c5c683303f1dc728c155b0b0))
 
 # [1.2.0](https://github.com/gi4nks/wise/compare/v1.1.1...v1.2.0) (2026-04-18)
 
@@ -57,10 +60,6 @@
 ### Features
 
 * **core:** add extraBody support for custom provider parameters ([8ba41f3](https://github.com/gi4nks/wise/commit/8ba41f3d47fd3f8aca5147bc81dff9bf133e4697))
-
-## [2.2.1] - 2026-12-26
-
-- Release v2.2.1
 
 ## [1.1.1](https://github.com/gi4nks/wise/compare/v1.1.0...v1.1.1) (2026-04-18)
 
