@@ -1,7 +1,28 @@
 import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  const order: string[] = (globalThis as { __wiseWriteOrder?: string[] }).__wiseWriteOrder ??= [];
+  return {
+    ...actual,
+    open: ((...args: Parameters<typeof actual.open>) => actual.open(...args).then((handle) => {
+      const originalSync = handle.sync.bind(handle);
+      handle.sync = (async () => {
+        const info = await handle.stat();
+        order.push(info.isDirectory() ? 'sync:dir' : 'sync:file');
+        return originalSync();
+      }) as typeof handle.sync;
+      return handle;
+    })) as typeof actual.open,
+    rename: ((...args: Parameters<typeof actual.rename>) => {
+      order.push('rename');
+      return actual.rename(...args);
+    }) as typeof actual.rename,
+  };
+});
 import {
   appCanUseRoute,
   appRoutes,
@@ -170,5 +191,18 @@ describe('Wise gateway config', () => {
     const path = join(directory, 'not-a-directory', 'gateway.json');
     await expect(statWiseConfig(path)).rejects.toBeInstanceOf(WiseConfigError);
     await expect(loadWiseConfigSnapshot(path)).rejects.toBeInstanceOf(WiseConfigError);
+  });
+
+  it('fsyncs the temp file and parent directory before rename', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wise-config-'));
+    directories.push(directory);
+    const path = join(directory, 'gateway.json');
+    const order = (globalThis as { __wiseWriteOrder: string[] }).__wiseWriteOrder;
+    order.length = 0;
+
+    await writeWiseConfig({ version: 2, routes: {}, appTokens: {} }, path);
+
+    expect(order).toEqual(['sync:file', 'sync:dir', 'rename']);
+    expect((await readWiseConfig(path)).version).toBe(2);
   });
 });

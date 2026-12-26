@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, mkdir, open, rename, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, rename, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -157,13 +157,26 @@ export async function readWiseConfig(path = wiseConfigPath()): Promise<WiseGatew
   return (await loadWiseConfigSnapshot(path)).config;
 }
 
+/** Atomically replaces `gateway.json`, fsyncing the temp file and parent directory before rename. */
 export async function writeWiseConfig(config: WiseGatewayConfig, path = wiseConfigPath()): Promise<void> {
   const directory = join(path, '..');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
   const temporary = `${path}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-  await chmod(temporary, 0o600);
+  const file = await open(temporary, 'w', 0o600);
+  try {
+    await file.writeFile(`${JSON.stringify(config, null, 2)}\n`);
+    await file.chmod(0o600);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  const parent = await open(directory, 'r');
+  try {
+    await parent.sync();
+  } finally {
+    await parent.close();
+  }
   await rename(temporary, path);
 }
 
