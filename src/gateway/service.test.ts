@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CredentialStore } from './credential-store.js';
 import { createAppToken, hashAppToken, writeWiseConfig, type WiseGatewayConfig } from './config.js';
-import { createWiseGatewayServer } from './service.js';
+import { createWiseGatewayServer, startWiseGateway } from './service.js';
 
 describe('Wise gateway service', () => {
   let server: ReturnType<typeof createWiseGatewayServer> | undefined;
@@ -275,5 +275,145 @@ describe('Wise gateway service', () => {
     expect(credentials.get).not.toHaveBeenCalled();
     expect(upstreamFetch).toHaveBeenCalledOnce();
     expect(new Headers(upstreamFetch.mock.calls[0][1]?.headers).get('authorization')).toBeNull();
+  });
+
+  it('returns 413 for bodies exceeding 10 MiB without forwarding upstream', async () => {
+    const appToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: { writing: writingRoute },
+      appTokens: { homo: { hash: hashAppToken(appToken), routes: ['writing'] } },
+    });
+    const credentials = mockCredentials();
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(credentials, upstreamFetch);
+
+    const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'writing', messages: [{ role: 'user', content: 'x'.repeat(10 * 1024 * 1024 + 1) }] }),
+    });
+
+    expect(response.status).toBe(413);
+    expect(await response.json()).toMatchObject({ error: { message: 'Request body exceeds 10 MiB' } });
+    expect(upstreamFetch).not.toHaveBeenCalled();
+  });
+
+  it('enforces per-route egress policy from the live config', async () => {
+    const appToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: {
+        metadata: { ...writingRoute, baseURL: 'https://169.254.169.254/v1', egress: { httpsOnly: true } },
+        local: {
+          ...writingRoute,
+          provider: 'ollama',
+          credentialAccount: '',
+          requiresCredential: false,
+          baseURL: 'http://127.0.0.1:11434/v1',
+          egress: { allowLoopback: true },
+        },
+      },
+      appTokens: { homo: { hash: hashAppToken(appToken), routes: ['metadata', 'local'] } },
+    });
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(mockCredentials(), upstreamFetch);
+    const base = `http://127.0.0.1:${port}`;
+    const request = (model: string) => fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model, messages: [], stream: true }),
+    });
+
+    const blocked = await request('metadata');
+    expect(blocked.status).toBe(403);
+    expect(upstreamFetch).not.toHaveBeenCalled();
+
+    const allowed = await request('local');
+    expect(allowed.status).toBe(200);
+    expect(await allowed.text()).toContain('[DONE]');
+    expect(upstreamFetch).toHaveBeenCalledOnce();
+  });
+
+  it('cancels the upstream stream when the client aborts mid-response', async () => {
+    const appToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: { writing: writingRoute },
+      appTokens: { homo: { hash: hashAppToken(appToken), routes: ['writing'] } },
+    });
+    let upstreamSignal: AbortSignal | undefined;
+    const cancelUpstream = vi.fn();
+    const encoder = new TextEncoder();
+    const upstreamFetch = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      upstreamSignal = init?.signal ?? undefined;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: start\n\n'));
+          upstreamSignal?.addEventListener('abort', () => {
+            try {
+              controller.enqueue(encoder.encode('data: late\n\n'));
+            } catch {
+              // Stream already closed.
+            }
+          }, { once: true });
+        },
+        cancel(reason) {
+          cancelUpstream(reason);
+        },
+      });
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+    });
+    const port = await listen(mockCredentials(), upstreamFetch);
+    const controller = new AbortController();
+
+    const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'writing', messages: [], stream: true }),
+      signal: controller.signal,
+    });
+    const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain('data: start');
+    controller.abort();
+
+    await vi.waitFor(() => expect(cancelUpstream).toHaveBeenCalled());
+    expect(upstreamSignal?.aborted).toBe(true);
+  });
+
+  it('enforces a shutdown drain deadline for in-flight requests', async () => {
+    const appToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: { writing: writingRoute },
+      appTokens: { homo: { hash: hashAppToken(appToken), routes: ['writing'] } },
+    });
+    let resolveUpstream: ((response: Response) => void) | undefined;
+    const upstreamFetch = vi.fn<typeof fetch>().mockImplementation(() => new Promise<Response>((resolve) => {
+      resolveUpstream = resolve;
+    }));
+    server = await startWiseGateway({
+      host: '127.0.0.1',
+      port: 0,
+      configPath,
+      credentials: mockCredentials(),
+      fetch: upstreamFetch,
+      shutdownTimeoutMs: 50,
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Server did not bind to a TCP port.');
+
+    const pending = fetch(`http://127.0.0.1:${address.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'writing', messages: [], stream: true }),
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(upstreamFetch).toHaveBeenCalledOnce());
+
+    const closed = once(server, 'close');
+    process.emit('SIGINT');
+    await closed;
+    resolveUpstream?.(new Response('data: [DONE]\n', { headers: { 'content-type': 'text/event-stream' } }));
+    await pending;
   });
 });

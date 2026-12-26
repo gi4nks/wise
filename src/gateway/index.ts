@@ -1,7 +1,6 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import {
   WiseBadRequestError,
-  WiseCredentialUnavailableError,
   WiseEgressDeniedError,
   WiseGatewayError,
   wiseGatewayErrorResponse,
@@ -82,85 +81,6 @@ export interface WiseGatewayRoute {
   headers?: Record<string, string>;
 }
 
-export interface WiseGatewayOptions {
-  /** Validate app-scoped tokens; return false for unknown/revoked tokens. */
-  authenticate: (token: string) => boolean | Promise<boolean>;
-  /** Enforce the app token's route allow-list. */
-  authorizeRoute?: (token: string, routeId: string) => boolean | Promise<boolean>;
-  /** Resolve an allow-listed route to its upstream and secret. */
-  resolveRoute: (routeId: string) => WiseGatewayRoute | undefined | Promise<WiseGatewayRoute | undefined>;
-  listRoutes?: (token: string) => string[] | Promise<string[]>;
-  fetch?: typeof fetch;
-}
-
-/**
- * Temporary permissive adapter kept for existing embedders. New integrations must use
- * `createStrictWiseGatewayHandler`, which requires route authorization, exact paths,
- * strict Bearer auth, hash-indexed tokens, and opt-in egress checks.
- */
-export function createWiseGatewayHandler(options: WiseGatewayOptions) {
-  const fetcher = options.fetch ?? fetch;
-
-  return async function handle(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    if (request.method === 'GET' && url.pathname.endsWith('/healthz')) {
-      return Response.json({ status: 'ok' });
-    }
-    const isModelsRequest = request.method === 'GET' && url.pathname.endsWith('/models');
-    const isCompletionRequest = request.method === 'POST' && url.pathname.endsWith('/chat/completions');
-    if (!isModelsRequest && !isCompletionRequest) {
-      return Response.json({ error: { message: 'Not found' } }, { status: 404 });
-    }
-
-    const token = request.headers.get('authorization')?.replace(/^Bearer\s+/i, '');
-    let authenticated = false;
-    try {
-      authenticated = Boolean(token && await options.authenticate(token));
-    } catch {
-      return Response.json({ error: { message: 'Wise authentication store unavailable' } }, { status: 503 });
-    }
-    if (!authenticated) {
-      return Response.json({ error: { message: 'Unauthorized' } }, { status: 401 });
-    }
-
-    if (isModelsRequest) {
-      const routes = await options.listRoutes?.(token!) ?? [];
-      return Response.json({ data: routes.map((id) => ({ id, object: 'model', owned_by: 'wise' })) });
-    }
-
-    let body: Record<string, unknown>;
-    try {
-      const parsed: unknown = await request.json();
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
-      body = parsed as Record<string, unknown>;
-    } catch {
-      return Response.json({ error: { message: 'Invalid JSON request body' } }, { status: 400 });
-    }
-
-    const routeId = body.model;
-    if (typeof routeId !== 'string' || !routeId.trim()) {
-      return Response.json({ error: { message: 'A Wise route ID is required in model' } }, { status: 400 });
-    }
-    if (options.authorizeRoute && !(await options.authorizeRoute(token!, routeId))) {
-      return Response.json({ error: { message: 'This app is not authorized for the requested Wise route' } }, { status: 403 });
-    }
-    let route: WiseGatewayRoute | undefined;
-    try {
-      route = await options.resolveRoute(routeId);
-    } catch (error) {
-      if (error instanceof WiseCredentialUnavailableError) {
-        return Response.json({ error: { message: error.message } }, { status: 503 });
-      }
-      return Response.json({ error: { message: 'Wise credential store unavailable' } }, { status: 503 });
-    }
-    if (!route) {
-      return Response.json({ error: { message: `Unknown Wise route: ${routeId}` } }, { status: 404 });
-    }
-
-    return await forwardWiseCompletion(request, route, body, fetcher);
-  };
-}
-
 /** Optional per-route egress restrictions applied to `route.baseURL` at runtime. */
 export interface WiseGatewayEgressPolicy {
   /** Require https: (default true); loopback cleartext needs `allowLoopback: true`. */
@@ -174,7 +94,7 @@ export interface WiseGatewayEgressPolicy {
 }
 
 /** Hardened gateway options: authorization and O(1) hash-indexed authentication are mandatory. */
-export interface StrictWiseGatewayOptions {
+export interface WiseGatewayOptions {
   /** O(1) lookup keyed by lowercase hex SHA-256 digest of the Bearer app token; returns the app ID. */
   authenticateByTokenHash: (tokenHash: string) => string | undefined | Promise<string | undefined>;
   /** Enforce the app token's route allow-list. */
@@ -185,10 +105,13 @@ export interface StrictWiseGatewayOptions {
   listRoutes?: (appId: string) => string[] | Promise<string[]>;
   /** Opt-in egress policies keyed by route ID; routes without a policy are unrestricted. */
   egressPolicies?: Readonly<Record<string, WiseGatewayEgressPolicy>>;
-  /** Custom egress validator override (receives route ID and resolved baseURL). */
+  /** Custom egress validator override (receives resolved baseURL). */
   validateEgressURL?: (baseURL: string) => void;
   fetch?: typeof fetch;
 }
+
+/** Alias retained for embedders that adopted the hardened constructor name. */
+export type StrictWiseGatewayOptions = WiseGatewayOptions;
 
 function assertValidWiseBaseURL(baseURL: string): URL {
   let url: URL;
@@ -339,23 +262,26 @@ async function forwardWiseCompletion(
 }
 
 /**
- * Hardened Fetch handler for an OpenAI-compatible Wise gateway: exact paths, strict Bearer
+ * Fetch handler for an OpenAI-compatible Wise gateway: exact paths, strict Bearer
  * auth, O(1) SHA-256 app-token index lookup, required route authorization, and opt-in
  * per-route HTTPS/egress policy enforcement.
  */
-export function createStrictWiseGatewayHandler(options: StrictWiseGatewayOptions) {
+export function createWiseGatewayHandler(options: WiseGatewayOptions) {
   if (typeof options.authenticateByTokenHash !== 'function') {
-    throw new TypeError('createStrictWiseGatewayHandler requires authenticateByTokenHash');
+    throw new TypeError('createWiseGatewayHandler requires authenticateByTokenHash');
   }
   if (typeof options.authorizeRoute !== 'function') {
-    throw new TypeError('createStrictWiseGatewayHandler requires authorizeRoute');
+    throw new TypeError('createWiseGatewayHandler requires authorizeRoute');
+  }
+  if (typeof options.resolveRoute !== 'function') {
+    throw new TypeError('createWiseGatewayHandler requires resolveRoute');
   }
   const fetcher = options.fetch ?? fetch;
   const validateEgress = options.validateEgressURL
     ? (_routeId: string, baseURL: string) => options.validateEgressURL!(baseURL)
     : createWiseEgressValidator(options.egressPolicies);
 
-  return async function handleStrict(request: Request): Promise<Response> {
+  return async function handle(request: Request): Promise<Response> {
     let url: URL;
     try {
       url = new URL(request.url);
@@ -448,3 +374,6 @@ export function createStrictWiseGatewayHandler(options: StrictWiseGatewayOptions
     return await forwardWiseCompletion(request, route, body, fetcher);
   };
 }
+
+/** Backwards-compatible alias for `createWiseGatewayHandler`. */
+export const createStrictWiseGatewayHandler = createWiseGatewayHandler;
