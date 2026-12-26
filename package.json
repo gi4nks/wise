@@ -1,33 +1,60 @@
 {
-  "name": "@gi4nks/wise",
-  "version": "2.2.0",
-  "description": "Unified AI provider abstraction for gi4nks monorepo",
-  "main": "./dist/index.js",
-  "module": "./dist/index.mjs",
-  "types": "./dist/index.d.ts",
   "bin": {
     "wise": "./dist/cli.js"
   },
+  "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.1",
+    "@ai-sdk/google": "^4.0.2",
+    "@ai-sdk/openai": "^4.0.2",
+    "@ai-sdk/openai-compatible": "^3.0.1",
+    "@napi-rs/keyring": "^2.1.1",
+    "ai": "^7.0.4",
+    "ai-sdk-ollama": "^4.0.0",
+    "zod": "^4.4.3"
+  },
+  "description": "Unified AI provider abstraction for gi4nks monorepo",
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@semantic-release/changelog": "^6.0.3",
+    "@semantic-release/git": "^10.0.1",
+    "@semantic-release/github": "^12.0.8",
+    "@semantic-release/npm": "^13.1.5",
+    "@types/node": "^24.19.2",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@typescript-eslint/eslint-plugin": "^8.61.0",
+    "@typescript-eslint/parser": "^8.61.0",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "semantic-release": "^25.0.5",
+    "tsup": "^8.5.1",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.61.0",
+    "vitest": "^4.1.8"
+  },
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs",
-      "require": "./dist/index.js"
-    },
-    "./react": {
-      "types": "./dist/react/index.d.ts",
-      "import": "./dist/react/index.mjs",
-      "require": "./dist/react/index.js"
+      "require": "./dist/index.js",
+      "types": "./dist/index.d.ts"
     },
     "./gateway": {
-      "types": "./dist/gateway/index.d.ts",
       "import": "./dist/gateway/index.mjs",
-      "require": "./dist/gateway/index.js"
+      "require": "./dist/gateway/index.js",
+      "types": "./dist/gateway/index.d.ts"
     },
     "./gateway/server": {
-      "types": "./dist/gateway-server/index.d.ts",
       "import": "./dist/gateway-server/index.mjs",
-      "require": "./dist/gateway-server/index.js"
+      "require": "./dist/gateway-server/index.js",
+      "types": "./dist/gateway-server/index.d.ts"
+    },
+    "./react": {
+      "import": "./dist/react/index.mjs",
+      "require": "./dist/react/index.js",
+      "types": "./dist/react/index.d.ts"
     }
   },
   "files": [
@@ -36,14 +63,25 @@
     "CHANGELOG.md",
     "docs/"
   ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "name": "@gi4nks/wise",
+  "peerDependencies": {
+    "react": ">=18.0.0",
+    "react-dom": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    }
+  },
   "publishConfig": {
     "access": "public",
-    "registry": "https://registry.npmjs.org/",
-    "provenance": true
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/gi4nks/wise.git"
+    "provenance": true,
+    "registry": "https://registry.npmjs.org/"
   },
   "release": {
     "branches": [
@@ -67,55 +105,17 @@
       ]
     ]
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gi4nks/wise.git"
+  },
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch",
     "lint": "eslint .",
-    "type-check": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "type-check": "tsc --noEmit"
   },
-  "dependencies": {
-    "@ai-sdk/anthropic": "^4.0.1",
-    "@ai-sdk/google": "^4.0.2",
-    "@ai-sdk/openai": "^4.0.2",
-    "@ai-sdk/openai-compatible": "^3.0.1",
-    "@napi-rs/keyring": "^2.1.1",
-    "ai": "^7.0.4",
-    "ai-sdk-ollama": "^4.0.0",
-    "zod": "^4.4.3"
-  },
-  "peerDependencies": {
-    "react": ">=18.0.0",
-    "react-dom": ">=18.0.0"
-  },
-  "peerDependenciesMeta": {
-    "react": {
-      "optional": true
-    },
-    "react-dom": {
-      "optional": true
-    }
-  },
-  "devDependencies": {
-    "@eslint/js": "^9.39.5",
-    "@semantic-release/changelog": "^6.0.3",
-    "@semantic-release/git": "^10.0.1",
-    "@semantic-release/github": "^12.0.8",
-    "@semantic-release/npm": "^13.1.5",
-    "@types/node": "^24.19.2",
-    "@types/react": "^19.2.17",
-    "@types/react-dom": "^19.2.3",
-    "@typescript-eslint/eslint-plugin": "^8.61.0",
-    "@typescript-eslint/parser": "^8.61.0",
-    "eslint": "^9.39.5",
-    "eslint-plugin-react": "^7.37.5",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "react": "^19.2.7",
-    "react-dom": "^19.2.7",
-    "semantic-release": "^25.0.5",
-    "tsup": "^8.5.1",
-    "typescript": "^6.0.3",
-    "typescript-eslint": "^8.61.0",
-    "vitest": "^4.1.8"
-  }
+  "types": "./dist/index.d.ts",
+  "version": "2.2.1"
 }
