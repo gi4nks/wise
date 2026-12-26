@@ -18,6 +18,7 @@ export default defineConfig([
     },
     format: ['cjs', 'esm'],
     dts: true,
+    sourcemap: true,
     external: ['react', 'react-dom'],
     outDir: 'dist/react',
   },
@@ -27,6 +28,7 @@ export default defineConfig([
     },
     format: ['cjs', 'esm'],
     dts: true,
+    sourcemap: true,
     outDir: 'dist/gateway',
   },
   {
@@ -35,6 +37,7 @@ export default defineConfig([
     },
     format: ['cjs', 'esm'],
     dts: true,
+    sourcemap: true,
     outDir: 'dist/gateway-server',
   },
   {
@@ -43,5 +46,6 @@ export default defineConfig([
     },
     format: ['cjs'],
     dts: false,
+    sourcemap: true,
   },
 ]);

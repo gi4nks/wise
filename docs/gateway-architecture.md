@@ -8,7 +8,7 @@ Wise owns provider credentials and performs inference calls. Applications use a 
 
 The gateway protocol is OpenAI Chat Completions compatible. It supports compatible upstreams such as OpenRouter, MLX Serve, Ollama-compatible servers, OpenCode-compatible servers, and other OpenAI-compatible endpoints. It preserves request bodies and streams responses through, including tool declarations and tool-call chunks. Native Anthropic and Gemini transports need explicit protocol adapters before those providers can be routed through the gateway.
 
-The SDK consumer calls `createWiseGatewayModel(routeId, { baseURL, token })` and continues to pass the resulting model to `generateText` or `streamText`. Route IDs are configured by Wise and map to an upstream base URL, model ID, and credential resolver. Each app token has an explicit allow-list of route IDs; model discovery returns only routes granted to that app. An app token authorizes the app to use Wise; it is distinct from any provider key.
+The SDK consumer calls `createWiseGatewayModel(routeId, { baseURL, token })` and continues to pass the resulting model to `generateText` or `streamText`. Route IDs are configured by Wise and map to an upstream base URL, model ID, and credential resolver. Each app token has an explicit allow-list of route IDs; route-ID discovery (`listWiseGatewayModels` / `GET /models`) returns only routes granted to that app. An app token authorizes the app to use Wise; it is distinct from any provider key.
 
 ## Security boundary
 
@@ -22,11 +22,11 @@ The SDK consumer calls `createWiseGatewayModel(routeId, { baseURL, token })` and
 - Each host owns its own OS credential store. The same Wise CLI can be installed locally on each host; it does not copy or sync keys between hosts.
 - `wise --target aristotele <command...>` delegates management to Aristotele over SSH; it does not transfer vault contents. The default target is always the current host.
 - The gateway binds to loopback by default. For remote app containers, expose it only on a private host network behind the deployment's existing network boundary; do not publish the unauthenticated port directly to the public internet.
-- `wise service install` creates a per-user LaunchAgent in the GUI domain so it can use the user's Keychain after that Keychain is unlocked. An SSH shell alone is not sufficient to unlock or authorize Keychain access on Aristotele.
+- `wise service install` creates a per-user LaunchAgent in the GUI domain so it can use the user's Keychain after that Keychain is unlocked. An SSH shell alone is not sufficient to unlock or authorize Keychain access on Aristotele. **Verification gap:** real macOS Keychain unlock and GUI-domain LaunchAgent credential access on Aristotele have not been verified end to end; automated tests mock `@napi-rs/keyring` and `launchctl` only, so a live check in Aristotele's GUI session (unlock login Keychain, run `wise key set`, start the service, call a real route) is still required before migrating Aristotele-hosted apps.
 
 ## Limits and migration
 
-This slice deliberately handles OpenAI-compatible chat endpoints. It does not claim native support for Anthropic or Gemini request formats, embeddings, image generation, or model discovery. Existing direct-key `ProviderConfig` APIs remain available during migration. HOMO's server-side model factory is a good first app seam because the rest of its generation code already consumes AI SDK models.
+This slice deliberately handles OpenAI-compatible chat endpoints. Route-ID discovery is implemented (`GET /models`, `listWiseGatewayModels`), but upstream provider catalog discovery is not: it does not claim native support for Anthropic or Gemini request formats, embeddings, or image generation. Existing direct-key `ProviderConfig` APIs remain available during migration. HOMO's server-side model factory is a good first app seam because the rest of its generation code already consumes AI SDK models.
 
 ## Follow-up sequence
 
