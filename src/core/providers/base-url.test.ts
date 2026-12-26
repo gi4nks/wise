@@ -50,8 +50,8 @@ describe('custom provider base URLs', () => {
       gemini: { apiKey: 'test-key', baseUrl: 'https://proxy.example/v1beta/' },
     });
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://proxy.example/v1beta/models?key=test-key',
-      expect.any(Object),
+      'https://proxy.example/v1beta/models',
+      expect.objectContaining({ headers: expect.objectContaining({ 'x-goog-api-key': 'test-key' }) }),
     );
     expect(models.map(({ id }) => id)).toEqual(['gemini-custom']);
 

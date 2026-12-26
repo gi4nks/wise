@@ -11,7 +11,11 @@ import {
   wiseConfigPath,
   type WiseConfigSnapshot,
 } from './config.js';
-import { createWiseGatewayHandler, type WiseGatewayRoute } from './index.js';
+import {
+  createWiseGatewayHandler,
+  WiseCredentialUnavailableError,
+  type WiseGatewayRoute,
+} from './index.js';
 
 function readRequestBody(request: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -109,8 +113,14 @@ export function createWiseGatewayServer(options: {
     resolveRoute: async (routeId): Promise<WiseGatewayRoute | undefined> => {
       const route = (await currentConfig()).routes[routeId];
       if (!route) return undefined;
+      if (route.requiresCredential === false) {
+        return { baseURL: route.baseURL, model: route.model };
+      }
       const apiKey = await credentials.get(route.provider, route.credentialAccount);
-      return { baseURL: route.baseURL, model: route.model, apiKey: apiKey ?? undefined };
+      if (!apiKey) {
+        throw new WiseCredentialUnavailableError('Wise provider credential unavailable');
+      }
+      return { baseURL: route.baseURL, model: route.model, apiKey };
     },
     fetch: options.fetch,
   });

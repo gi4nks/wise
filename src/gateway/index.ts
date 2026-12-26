@@ -55,6 +55,14 @@ export function createWiseGatewayModel(
   return provider.chatModel(routeId);
 }
 
+/** Thrown by `resolveRoute` when a route's provider credential is unavailable (503). */
+export class WiseCredentialUnavailableError extends Error {
+  constructor(message = 'Wise provider credential unavailable') {
+    super(message);
+    this.name = 'WiseCredentialUnavailableError';
+  }
+}
+
 export interface WiseGatewayRoute {
   /** OpenAI-compatible upstream endpoint, including `/v1` when required. */
   baseURL: string;
@@ -127,7 +135,10 @@ export function createWiseGatewayHandler(options: WiseGatewayOptions) {
     let route: WiseGatewayRoute | undefined;
     try {
       route = await options.resolveRoute(routeId);
-    } catch {
+    } catch (error) {
+      if (error instanceof WiseCredentialUnavailableError) {
+        return Response.json({ error: { message: error.message } }, { status: 503 });
+      }
       return Response.json({ error: { message: 'Wise credential store unavailable' } }, { status: 503 });
     }
     if (!route) {

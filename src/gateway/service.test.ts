@@ -198,4 +198,82 @@ describe('Wise gateway service', () => {
       data: [{ id: 'writing', owned_by: 'wise' }, { id: 'drafting', owned_by: 'wise' }],
     });
   });
+
+  it('returns local 503 without forwarding when the provider credential is missing', async () => {
+    const appToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: { writing: writingRoute },
+      appTokens: { homo: { hash: hashAppToken(appToken), routes: ['writing'] } },
+    });
+    const credentials = mockCredentials();
+    credentials.get.mockResolvedValue(null);
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(credentials, upstreamFetch);
+
+    const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'writing', messages: [{ role: 'user', content: 'hello' }], stream: true }),
+    });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { message: 'Wise provider credential unavailable' } });
+    expect(credentials.get).toHaveBeenCalledWith('openrouter', 'primary');
+    expect(upstreamFetch).not.toHaveBeenCalled();
+  });
+
+  it('returns local 503 without forwarding when the credential store throws', async () => {
+    const appToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: { writing: writingRoute },
+      appTokens: { homo: { hash: hashAppToken(appToken), routes: ['writing'] } },
+    });
+    const credentials = mockCredentials();
+    credentials.get.mockRejectedValue(new Error('keyring unavailable'));
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(credentials, upstreamFetch);
+
+    const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'writing', messages: [{ role: 'user', content: 'hello' }], stream: true }),
+    });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { message: 'Wise credential store unavailable' } });
+    expect(upstreamFetch).not.toHaveBeenCalled();
+  });
+
+  it('allows keyless upstreams only when explicitly opted out with requiresCredential: false', async () => {
+    const appToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: {
+        local: {
+          ...writingRoute,
+          provider: 'ollama',
+          credentialAccount: '',
+          requiresCredential: false,
+        },
+      },
+      appTokens: { homo: { hash: hashAppToken(appToken), routes: ['local'] } },
+    });
+    const credentials = mockCredentials();
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(credentials, upstreamFetch);
+
+    const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'local', messages: [{ role: 'user', content: 'hello' }], stream: true }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('[DONE]');
+    expect(credentials.get).not.toHaveBeenCalled();
+    expect(upstreamFetch).toHaveBeenCalledOnce();
+    expect(new Headers(upstreamFetch.mock.calls[0][1]?.headers).get('authorization')).toBeNull();
+  });
 });

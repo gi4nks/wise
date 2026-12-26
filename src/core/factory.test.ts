@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { listAllModels } from './factory';
+import { listAllModels, listModels } from './factory';
 import { modelCache } from './cache';
 
 describe('listAllModels', () => {
@@ -80,5 +80,55 @@ describe('listAllModels', () => {
 
     expect(models).toHaveLength(2);
     expect(models[0]).toMatchObject({ id: 'Qwen3.5-122B-A10B-4bit', provider: 'omlx' });
+  });
+
+  it('should hash and normalize cache keys so API keys are never stored verbatim', async () => {
+    const secret = 'sk-ant-plaintext-secret-987654321';
+    const setSpy = vi.spyOn(modelCache, 'set');
+    const getSpy = vi.spyOn(modelCache, 'get');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      (global.fetch as any).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ data: [{ id: 'claude-3-opus' }] }),
+      });
+      getSpy.mockImplementationOnce(() => {
+        throw new Error(`request failed for key=${secret}`);
+      });
+      await listModels('anthropic', { anthropic: { apiKey: secret } });
+
+      expect(errorSpy).toHaveBeenCalledOnce();
+      const logged = String(errorSpy.mock.calls[0].join(' '));
+      expect(logged).not.toContain(secret);
+      expect(logged).toContain('[REDACTED]');
+
+      (global.fetch as any).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ data: [{ id: 'claude-3-opus' }] }),
+      });
+      await listModels('anthropic', { anthropic: { apiKey: secret } });
+
+      const cacheKey = setSpy.mock.calls[0][0];
+      expect(cacheKey).toMatch(/^anthropic:[0-9a-f]{64}$/);
+      expect(cacheKey).not.toContain(secret);
+      for (const key of (modelCache as any).store.keys()) {
+        expect(key).not.toContain(secret);
+      }
+
+      // Equivalent configs with different key order share the same normalized cache key.
+      (global.fetch as any).mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ data: [{ id: 'claude-3-opus' }] }),
+      });
+      await listModels('anthropic', { anthropic: { baseUrl: 'https://api.test', apiKey: secret } });
+      expect((global.fetch as any).mock.calls.length).toBe(2);
+    } finally {
+      setSpy.mockRestore();
+      getSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 });

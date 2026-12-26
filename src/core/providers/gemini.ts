@@ -10,9 +10,11 @@ export async function listGeminiModels(
     ? baseUrl.replace(/\/+$/, '')
     : 'https://generativelanguage.googleapis.com/v1beta';
   try {
+    // Send the key as a header so it never appears in URLs, fetch errors or logs.
     const response = await fetch(
-      `${base}/models?key=${apiKey}`,
+      `${base}/models`,
       {
+        headers: { 'x-goog-api-key': apiKey },
         signal: options?.signal,
       }
     );
@@ -35,8 +37,14 @@ export async function listGeminiModels(
           description: model.description,
         };
       });
-  } catch (_error) {
-    // Fallback to stable static list if API call fails or key is invalid
+  } catch (error) {
+    // Fallback to stable static list if API call fails or key is invalid.
+    // Never log raw Error objects or URLs, which could embed the API key.
+    const message = error instanceof Error ? error.message : String(error);
+    const redacted = (apiKey ? message.split(apiKey).join('[REDACTED]') : message)
+      .replace(/([?&](?:key|api_key|apikey|access_token|token)=)[^&\s]+/gi, '$1[REDACTED]')
+      .replace(/(Bearer\s+)[^\s,"']+/gi, '$1[REDACTED]');
+    console.error(`Gemini model discovery failed: ${redacted}`);
     return [
       { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', provider: 'gemini', description: 'Fast and efficient' },
       { id: 'gemini-1.5-pro', name: 'Gemini 1.5 Pro', provider: 'gemini', description: 'High intelligence' },
