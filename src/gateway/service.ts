@@ -10,7 +10,6 @@ import {
   WiseConfigError,
   wiseConfigPath,
   type WiseConfigSnapshot,
-  type WiseGatewayConfig,
 } from './config.js';
 import { createWiseGatewayHandler, type WiseGatewayRoute } from './index.js';
 
@@ -94,16 +93,14 @@ class LiveWiseConfigLoader {
 }
 
 export function createWiseGatewayServer(options: {
-  /** Static config adapter; omit to reload `gateway.json` live. */
-  config?: WiseGatewayConfig;
+  /** Path to `gateway.json`; defaults to `wiseConfigPath()` and reloads live on change or SIGHUP. */
   configPath?: string;
   credentials?: CredentialStore;
   fetch?: typeof fetch;
 }) {
   const credentials = options.credentials ?? new WiseCredentialStore();
-  const liveConfig = options.config ? undefined : new LiveWiseConfigLoader(options.configPath ?? wiseConfigPath());
-  const currentConfig = async (): Promise<WiseGatewayConfig> =>
-    options.config ?? (await liveConfig!.current()).config;
+  const liveConfig = new LiveWiseConfigLoader(options.configPath ?? wiseConfigPath());
+  const currentConfig = async () => (await liveConfig.current()).config;
 
   const handle = createWiseGatewayHandler({
     authenticate: async (token) => hasAppToken(await currentConfig(), token),
@@ -152,11 +149,9 @@ export function createWiseGatewayServer(options: {
     }
   });
 
-  if (liveConfig) {
-    const onSighup = () => liveConfig.invalidate();
-    process.on('SIGHUP', onSighup);
-    server.once('close', () => process.off('SIGHUP', onSighup));
-  }
+  const onSighup = () => liveConfig.invalidate();
+  process.on('SIGHUP', onSighup);
+  server.once('close', () => process.off('SIGHUP', onSighup));
 
   return server;
 }
@@ -164,13 +159,11 @@ export function createWiseGatewayServer(options: {
 export async function startWiseGateway(options: {
   host?: string;
   port?: number;
-  config?: WiseGatewayConfig;
   configPath?: string;
   credentials?: CredentialStore;
   fetch?: typeof fetch;
 }) {
   const server = createWiseGatewayServer({
-    config: options.config,
     configPath: options.configPath,
     credentials: options.credentials,
     fetch: options.fetch,

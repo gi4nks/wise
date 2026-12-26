@@ -1,47 +1,93 @@
 import { once } from 'node:events';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CredentialStore } from './credential-store.js';
-import { createAppToken, hashAppToken, type WiseGatewayConfig } from './config.js';
+import { createAppToken, hashAppToken, writeWiseConfig, type WiseGatewayConfig } from './config.js';
 import { createWiseGatewayServer } from './service.js';
 
 describe('Wise gateway service', () => {
   let server: ReturnType<typeof createWiseGatewayServer> | undefined;
-  afterEach(async () => {
-    if (!server?.listening) return;
-    server.close();
-    await once(server, 'close');
-    server = undefined;
+  let configDir: string | undefined;
+  let configPath: string;
+  let tempFileSeq = 0;
+
+  beforeEach(async () => {
+    configDir = await mkdtemp(join(tmpdir(), 'wise-gateway-'));
+    configPath = join(configDir, 'gateway.json');
   });
+
+  afterEach(async () => {
+    if (server?.listening) {
+      server.close();
+      server.closeAllConnections();
+      await once(server, 'close');
+    }
+    server = undefined;
+    if (configDir) await rm(configDir, { recursive: true, force: true });
+    configDir = undefined;
+  });
+
+  const writingRoute = {
+    provider: 'openrouter',
+    model: 'vendor/model',
+    baseURL: 'https://provider.test/v1',
+    credentialAccount: 'primary',
+  };
+
+  function mockCredentials(): CredentialStore {
+    return {
+      get: vi.fn().mockResolvedValue('provider-secret'),
+      set: vi.fn(),
+      delete: vi.fn(),
+    };
+  }
+
+  function mockUpstreamFetch() {
+    return vi.fn<typeof fetch>().mockResolvedValue(new Response('data: [DONE]\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    }));
+  }
+
+  async function writeConfig(config: WiseGatewayConfig): Promise<void> {
+    await writeWiseConfig(config, configPath);
+  }
+
+  /** Atomically replaces the config so stat-based reload detection always sees a new inode. */
+  async function writeRawConfig(raw: string): Promise<void> {
+    const temp = join(configDir!, `gateway.test.${++tempFileSeq}.tmp`);
+    await writeFile(temp, raw);
+    await rename(temp, configPath);
+  }
+
+  async function listen(credentials: CredentialStore, upstreamFetch: typeof fetch): Promise<number> {
+    server = createWiseGatewayServer({ configPath, credentials, fetch: upstreamFetch });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Server did not bind to a TCP port.');
+    return address.port;
+  }
 
   it('serves the OpenAI-compatible route with credentials fetched from the host store', async () => {
     const appToken = createAppToken();
     const config: WiseGatewayConfig = {
       version: 2,
-      routes: {
-        writing: { provider: 'openrouter', model: 'vendor/model', baseURL: 'https://provider.test/v1', credentialAccount: 'primary' },
-      },
+      routes: { writing: writingRoute },
       appTokens: { homo: { hash: hashAppToken(appToken), routes: ['writing'] } },
     };
-    const credentials: CredentialStore = {
-      get: vi.fn().mockResolvedValue('provider-secret'),
-      set: vi.fn(),
-      delete: vi.fn(),
-    };
-    const upstreamFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response('data: [DONE]\n', {
-      headers: { 'content-type': 'text/event-stream' },
-    }));
-    server = createWiseGatewayServer({ config, credentials, fetch: upstreamFetch });
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new Error('Server did not bind to a TCP port.');
+    await writeConfig(config);
+    const credentials = mockCredentials();
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(credentials, upstreamFetch);
 
-    const models = await fetch(`http://127.0.0.1:${address.port}/v1/models`, {
+    const models = await fetch(`http://127.0.0.1:${port}/v1/models`, {
       headers: { authorization: `Bearer ${appToken}` },
     });
     expect(await models.json()).toMatchObject({ data: [{ id: 'writing', owned_by: 'wise' }] });
 
-    const completion = await fetch(`http://127.0.0.1:${address.port}/v1/chat/completions`, {
+    const completion = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'writing', messages: [{ role: 'user', content: 'hello' }], stream: true }),
@@ -54,9 +100,102 @@ describe('Wise gateway service', () => {
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer provider-secret');
     expect(JSON.parse(String(init?.body)).model).toBe('vendor/model');
 
-    const rejected = await fetch(`http://127.0.0.1:${address.port}/v1/models`, {
+    const rejected = await fetch(`http://127.0.0.1:${port}/v1/models`, {
       headers: { authorization: 'Bearer invalid' },
     });
     expect(rejected.status).toBe(401);
+  });
+
+  it('reloads config live for revoked tokens, removed routes, added routes and invalid JSON', async () => {
+    const homoToken = createAppToken();
+    const revokedToken = createAppToken();
+    const addedToken = createAppToken();
+    const draftingRoute = { ...writingRoute, model: 'vendor/draft' };
+    const reasoningRoute = { ...writingRoute, model: 'vendor/reasoning' };
+    const initialConfig: WiseGatewayConfig = {
+      version: 2,
+      routes: { writing: writingRoute, drafting: draftingRoute },
+      appTokens: {
+        homo: { hash: hashAppToken(homoToken), routes: ['writing', 'drafting'] },
+        legacy: { hash: hashAppToken(revokedToken), routes: ['drafting'] },
+      },
+    };
+    await writeConfig(initialConfig);
+    const credentials = mockCredentials();
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(credentials, upstreamFetch);
+    const base = `http://127.0.0.1:${port}`;
+
+    const initialModels = await fetch(`${base}/v1/models`, {
+      headers: { authorization: `Bearer ${homoToken}` },
+    });
+    expect(await initialModels.json()).toMatchObject({
+      data: [{ id: 'writing', owned_by: 'wise' }, { id: 'drafting', owned_by: 'wise' }],
+    });
+
+    const updatedConfig: WiseGatewayConfig = {
+      version: 2,
+      routes: { writing: writingRoute, reasoning: reasoningRoute },
+      appTokens: {
+        homo: { hash: hashAppToken(homoToken), routes: ['writing'] },
+        fresh: { hash: hashAppToken(addedToken), routes: ['reasoning'] },
+      },
+    };
+    await writeConfig(updatedConfig);
+
+    // Revoked app token must immediately lose access.
+    const revoked = await fetch(`${base}/v1/models`, {
+      headers: { authorization: `Bearer ${revokedToken}` },
+    });
+    expect(revoked.status).toBe(401);
+
+    // Removed route must be rejected rather than forwarded upstream.
+    const upstreamCallsBeforeRemoved = upstreamFetch.mock.calls.length;
+    const removedRoute = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${homoToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'drafting', messages: [{ role: 'user', content: 'hello' }], stream: true }),
+    });
+    expect([403, 404]).toContain(removedRoute.status);
+    expect(upstreamFetch.mock.calls.length).toBe(upstreamCallsBeforeRemoved);
+
+    // Added route and app token become usable without restarting the server.
+    const addedModels = await fetch(`${base}/v1/models`, {
+      headers: { authorization: `Bearer ${addedToken}` },
+    });
+    expect(await addedModels.json()).toMatchObject({ data: [{ id: 'reasoning', owned_by: 'wise' }] });
+    const addedCompletion = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${addedToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'reasoning', messages: [{ role: 'user', content: 'hello' }], stream: true }),
+    });
+    expect(addedCompletion.status).toBe(200);
+    expect(await addedCompletion.text()).toContain('[DONE]');
+    expect(JSON.parse(String(upstreamFetch.mock.calls.at(-1)?.[1]?.body)).model).toBe('vendor/reasoning');
+
+    // Corrupt config fails closed: no token grants access and nothing is forwarded upstream.
+    const upstreamCallsBeforeInvalid = upstreamFetch.mock.calls.length;
+    await writeRawConfig('{ invalid json');
+    const invalidModels = await fetch(`${base}/v1/models`, {
+      headers: { authorization: `Bearer ${homoToken}` },
+    });
+    expect(invalidModels.status).toBe(503);
+    const invalidCompletion = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${homoToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'writing', messages: [{ role: 'user', content: 'hello' }], stream: true }),
+    });
+    expect(invalidCompletion.status).toBe(503);
+    expect(upstreamFetch.mock.calls.length).toBe(upstreamCallsBeforeInvalid);
+
+    // A valid config restores service.
+    await writeConfig(initialConfig);
+    const recovered = await fetch(`${base}/v1/models`, {
+      headers: { authorization: `Bearer ${homoToken}` },
+    });
+    expect(recovered.status).toBe(200);
+    expect(await recovered.json()).toMatchObject({
+      data: [{ id: 'writing', owned_by: 'wise' }, { id: 'drafting', owned_by: 'wise' }],
+    });
   });
 });
