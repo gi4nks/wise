@@ -1,6 +1,40 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { listAllModels, listModels } from './factory';
+import { createAIModel, listAllModels, listModels } from './factory';
 import { modelCache } from './cache';
+
+const clientFactories = vi.hoisted(() => ({
+  createAnthropicClient: vi.fn(),
+  createGeminiClient: vi.fn(),
+  createOllamaClient: vi.fn(),
+  createOpenAIClient: vi.fn(),
+  createOpenCodeClient: vi.fn(),
+  createOmlxClient: vi.fn(),
+}));
+
+vi.mock('./providers/anthropic', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./providers/anthropic')>()),
+  createAnthropicClient: clientFactories.createAnthropicClient,
+}));
+vi.mock('./providers/gemini', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./providers/gemini')>()),
+  createGeminiClient: clientFactories.createGeminiClient,
+}));
+vi.mock('./providers/ollama', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./providers/ollama')>()),
+  createOllamaClient: clientFactories.createOllamaClient,
+}));
+vi.mock('./providers/openai', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./providers/openai')>()),
+  createOpenAIClient: clientFactories.createOpenAIClient,
+}));
+vi.mock('./providers/opencode', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./providers/opencode')>()),
+  createOpenCodeClient: clientFactories.createOpenCodeClient,
+}));
+vi.mock('./providers/omlx', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./providers/omlx')>()),
+  createOmlxClient: clientFactories.createOmlxClient,
+}));
 
 describe('listAllModels', () => {
   beforeEach(() => {
@@ -130,5 +164,95 @@ describe('listAllModels', () => {
       getSpy.mockRestore();
       errorSpy.mockRestore();
     }
+  });
+});
+
+describe('createAIModel', () => {
+  function stub(factory: ReturnType<typeof vi.fn>, provider: string) {
+    factory.mockImplementation((...args: unknown[]) =>
+      (modelId: string) => ({ provider, args, modelId }),
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    stub(clientFactories.createAnthropicClient, 'anthropic');
+    stub(clientFactories.createGeminiClient, 'gemini');
+    stub(clientFactories.createOllamaClient, 'ollama');
+    stub(clientFactories.createOpenAIClient, 'openai');
+    stub(clientFactories.createOpenCodeClient, 'opencode');
+    stub(clientFactories.createOmlxClient, 'omlx');
+  });
+
+  it('dispatches keyed providers to their client factory with apiKey and baseUrl', () => {
+    expect(createAIModel('anthropic', 'claude-3-opus', {
+      anthropic: { apiKey: 'ant-key', baseUrl: 'https://ant.test' },
+    })).toMatchObject({ provider: 'anthropic', args: ['ant-key', 'https://ant.test'], modelId: 'claude-3-opus' });
+
+    expect(createAIModel('gemini', 'gemini-2.5-pro', {
+      gemini: { apiKey: 'gem-key', baseUrl: 'https://gem.test' },
+    })).toMatchObject({ provider: 'gemini', args: ['gem-key', 'https://gem.test'], modelId: 'gemini-2.5-pro' });
+
+    expect(createAIModel('openai', 'gpt-4o', {
+      openai: { apiKey: 'oai-key', baseUrl: 'https://oai.test' },
+    })).toMatchObject({ provider: 'openai', args: ['oai-key', 'https://oai.test'], modelId: 'gpt-4o' });
+  });
+
+  it('dispatches ollama without requiring an API key and spreads extraBody without forcing think', () => {
+    const modelFactory = vi.fn((modelId: string) => ({ provider: 'ollama', modelId }));
+    clientFactories.createOllamaClient.mockImplementationOnce(() => modelFactory);
+
+    expect(createAIModel('ollama', 'qwen3:latest', {
+      ollama: {
+        baseUrl: 'http://localhost:11434',
+        apiKey: 'optional-key',
+        extraBody: { think: false, num_ctx: 4096 },
+      },
+    })).toEqual({ provider: 'ollama', modelId: 'qwen3:latest' });
+    expect(clientFactories.createOllamaClient).toHaveBeenCalledWith('http://localhost:11434', 'optional-key');
+    expect(modelFactory).toHaveBeenCalledOnce();
+    expect(modelFactory).toHaveBeenCalledWith('qwen3:latest', {
+      think: false,
+      num_ctx: 4096,
+      options: { think: false, num_ctx: 4096 },
+    });
+
+    // Ollama works with no config at all (keyless local upstream).
+    clientFactories.createOllamaClient.mockClear();
+    createAIModel('ollama', 'llama3:latest', {});
+    expect(clientFactories.createOllamaClient).toHaveBeenCalledWith(undefined, undefined);
+  });
+
+  it('dispatches opencode and omlx with their extraBody payloads', () => {
+    expect(createAIModel('opencode', 'openai/gpt-4o', {
+      opencode: { apiKey: 'oc-key', baseUrl: 'https://oc.test/v1', extraBody: { stream: true } },
+    })).toMatchObject({
+      provider: 'opencode',
+      args: ['oc-key', 'https://oc.test/v1', { stream: true }],
+      modelId: 'openai/gpt-4o',
+    });
+
+    expect(createAIModel('omlx', 'Qwen3.5-122B-A10B-4bit', {
+      omlx: { apiKey: 'omlx-key', baseUrl: 'http://lab:8010/v1', extraBody: { temperature: 0.1 } },
+    })).toMatchObject({
+      provider: 'omlx',
+      args: ['omlx-key', 'http://lab:8010/v1', { temperature: 0.1 }],
+      modelId: 'Qwen3.5-122B-A10B-4bit',
+    });
+  });
+
+  it('rejects missing API keys and unsupported providers before calling any client factory', () => {
+    const cases: Array<[Parameters<typeof createAIModel>[0], RegExp]> = [
+      ['anthropic', /Anthropic API key is missing/],
+      ['gemini', /Gemini API key is missing/],
+      ['openai', /OpenAI API key is missing/],
+      ['opencode', /OpenCode API key is missing/],
+      ['omlx', /oMLX API key is missing/],
+      ['unknown' as any, /Unsupported provider: unknown/],
+    ];
+    for (const [provider, message] of cases) {
+      expect(() => createAIModel(provider, 'some-model', {})).toThrow(message);
+    }
+    expect(Object.values(clientFactories).every((factory) => factory.mock.calls.length === 0)).toBe(true);
   });
 });

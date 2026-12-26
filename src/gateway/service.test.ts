@@ -432,4 +432,149 @@ describe('Wise gateway service', () => {
     await expect(startWiseGateway({ configPath, credentials: mockCredentials() }))
       .rejects.toThrow(/WISE_GATEWAY_PORT must be an integer between 1 and 65535/);
   });
+
+  it('accepts a 10 MiB body and returns 413 for one byte over the cap', async () => {
+    const appToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: { writing: writingRoute },
+      appTokens: { homo: { hash: hashAppToken(appToken), routes: ['writing'] } },
+    });
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(mockCredentials(), upstreamFetch);
+
+    const cap = 10 * 1024 * 1024;
+    const overhead = Buffer.byteLength(JSON.stringify({
+      model: 'writing', messages: [{ role: 'user', content: '' }], stream: true,
+    }));
+    const atCap = JSON.stringify({
+      model: 'writing',
+      messages: [{ role: 'user', content: 'x'.repeat(cap - overhead) }],
+      stream: true,
+    });
+    expect(Buffer.byteLength(atCap)).toBe(cap);
+
+    const request = (body: string) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
+      body,
+    });
+
+    const allowed = await request(atCap);
+    expect(allowed.status).toBe(200);
+    expect(await allowed.text()).toContain('[DONE]');
+    expect(upstreamFetch).toHaveBeenCalledOnce();
+
+    const tooLarge = await request(`${atCap} `);
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.json()).toMatchObject({ error: { message: 'Request body exceeds 10 MiB' } });
+    expect(upstreamFetch).toHaveBeenCalledOnce();
+  });
+
+  it('returns 404 for unknown paths and routes authorized by a token but absent from routes', async () => {
+    const appToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: { writing: writingRoute },
+      appTokens: { homo: { hash: hashAppToken(appToken), routes: ['missing'] } },
+    });
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(mockCredentials(), upstreamFetch);
+    const base = `http://127.0.0.1:${port}`;
+
+    const unknownPath = await fetch(`${base}/v1/other`, {
+      headers: { authorization: `Bearer ${appToken}` },
+    });
+    expect(unknownPath.status).toBe(404);
+
+    const unknownRoute = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'missing', messages: [], stream: true }),
+    });
+    expect(unknownRoute.status).toBe(404);
+    expect(await unknownRoute.json()).toMatchObject({ error: { message: 'Unknown Wise route: missing' } });
+    expect(upstreamFetch).not.toHaveBeenCalled();
+  });
+
+  it('reloads the live config on SIGHUP and invalidates old tokens', async () => {
+    const oldToken = createAppToken();
+    const newToken = createAppToken();
+    await writeConfig({
+      version: 2,
+      routes: { writing: writingRoute },
+      appTokens: { homo: { hash: hashAppToken(oldToken), routes: ['writing'] } },
+    });
+    const upstreamFetch = mockUpstreamFetch();
+    const port = await listen(mockCredentials(), upstreamFetch);
+    const base = `http://127.0.0.1:${port}`;
+    expect((await fetch(`${base}/v1/models`, { headers: { authorization: `Bearer ${oldToken}` } })).status).toBe(200);
+
+    await writeFile(configPath, JSON.stringify({
+      version: 2,
+      routes: { writing: writingRoute },
+      appTokens: { fresh: { hash: hashAppToken(newToken), routes: ['writing'] } },
+    }));
+    process.emit('SIGHUP');
+
+    expect((await fetch(`${base}/v1/models`, { headers: { authorization: `Bearer ${oldToken}` } })).status).toBe(401);
+    const fresh = await fetch(`${base}/v1/models`, { headers: { authorization: `Bearer ${newToken}` } });
+    expect(fresh.status).toBe(200);
+    expect(await fresh.json()).toMatchObject({ data: [{ id: 'writing', owned_by: 'wise' }] });
+  });
+
+  it('serves concurrent requests across tokens and routes without cross-talk', async () => {
+    const writingToken = createAppToken();
+    const draftingToken = createAppToken();
+    const draftingRoute = { ...writingRoute, provider: 'anthropic', model: 'vendor/draft' };
+    await writeConfig({
+      version: 2,
+      routes: { writing: writingRoute, drafting: draftingRoute },
+      appTokens: {
+        homo: { hash: hashAppToken(writingToken), routes: ['writing'] },
+        scribe: { hash: hashAppToken(draftingToken), routes: ['drafting'] },
+      },
+    });
+    const credentials: CredentialStore = {
+      get: vi.fn(async (provider: string) => `${provider}-secret`),
+      set: vi.fn(),
+      delete: vi.fn(),
+    };
+    const upstreamFetch = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      return new Response(`data: ${body.model}\n\ndata: [DONE]\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    const port = await listen(credentials, upstreamFetch);
+    const base = `http://127.0.0.1:${port}`;
+
+    const requests = Array.from({ length: 8 }, (_, index) => {
+      const drafting = index % 2 === 1;
+      return {
+        drafting,
+        response: fetch(`${base}/v1/chat/completions`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${drafting ? draftingToken : writingToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ model: drafting ? 'drafting' : 'writing', messages: [], stream: true }),
+        }),
+      };
+    });
+    const responses = await Promise.all(requests.map((item) => item.response));
+    for (const [index, response] of responses.entries()) {
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(text).toContain(requests[index].drafting ? 'data: vendor/draft' : 'data: vendor/model');
+      expect(text).toContain('[DONE]');
+    }
+    expect(upstreamFetch).toHaveBeenCalledTimes(8);
+    const authHeaders = upstreamFetch.mock.calls.map(([, init]) =>
+      new Headers(init?.headers).get('authorization'),
+    );
+    expect(authHeaders.filter((header) => header === 'Bearer openrouter-secret')).toHaveLength(4);
+    expect(authHeaders.filter((header) => header === 'Bearer anthropic-secret')).toHaveLength(4);
+  });
 });
