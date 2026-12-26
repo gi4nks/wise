@@ -80,3 +80,128 @@ Baseline documents: `CONTEXT.md:1-36`, `README.md:1-127`, `CHANGELOG.md:1-102`, 
 6. **Upstream request hardening and error redaction**: `redirect: 'error'` (`gateway/index.ts:150`), request `AbortSignal` propagation to upstream (`:149`, `service.ts:63-67`), 10 MiB body cap with 413 response (`service.ts:6-22,86`), allow-listed forwarded response headers (`gateway/index.ts:152-156`), streaming pass-through via `sendResponse` (`service.ts:24-41`), and generic upstream error bodies (`gateway/index.ts:157-167`).
 7. **Atomic config writes with restrictive permissions**: `writeWiseConfig` creates `0700` directory, writes a `0600` temp file and renames it into place (`config.ts:44-52`), avoiding partial JSON on crash; missing config is handled as an empty v2 config (`:39`).
 8. **Multi-entry packaging with automated quality gates**: five tsup entries cover library/React/gateway/server/CLI (`tsup.config.ts:3-47`, `package.json:11-32`), strict TypeScript (`tsconfig.json:14-29`) with optional React peers (`package.json:87-98`), and CI enforces `lint`, `test` and `build` before semantic-release with npm provenance (`.github/workflows/release.yml:29-44`, `package.json:39-43`). Unit tests exist for cache, factory, base URLs, Ollama auth, gateway config/handler/service.
+
+## 4. Issues, bugs & technical debt (severity-ordered)
+
+Labels: **VERIFIED** = directly established from file:line evidence or `git log`/`git show`; **INFERRED** = consequence that depends on deployment/runtime conditions not reproduced here. All gateway and CLI code entered the tree in one commit `45dbe05` ("feat: commit pending gateway, ollama provider and docs updates", 2026-12-13) with no subsequent gateway fixes in `git log -- src/gateway src/cli.ts`.
+
+### Critical / High
+
+**I1. Gateway snapshots `gateway.json` once at boot; revocations and route changes never take effect in a running service** — **VERIFIED** (impact: **INFERRED** for live deployments, direct from code for behavior)
+- Evidence: `src/gateway/service.ts:101-102` (`const config = options.config ?? await readWiseConfig()` once, passed to `createWiseGatewayServer`); `service.ts:49-58` closes over `options.config` for `authenticate` (`hasAppToken`), `authorizeRoute` (`appCanUseRoute`), `listRoutes` (`appRoutes`) and `resolveRoute` (`options.config.routes[routeId]`); `src/cli.ts:252-263` (`gateway start` keeps that server alive until SIGINT/SIGTERM); `cli.ts:114-163` (LaunchAgent only bootstraps/kickstarts during `service install`, not after CLI `app-token revoke` / `route remove` / `key remove`).
+- Impact: `wise app-token revoke` (`cli.ts:243-251`), `wise route remove` (`:220-228`) and `wise key remove` (`:179-185`) do not affect an already-running gateway; a revoked token keeps authorizing inference and a removed route keeps forwarding until the process is manually restarted. `docs/gateway-architecture.md:19` promises app-scoped allow-lists, so this is a security-control gap, not merely a convenience bug.
+- Effort: Medium. Trade-off: re-reading config per request (or on mtime/`SIGHUP` with atomic swap) adds a small disk read and requires handling malformed config without an auth bypass; caching by file inode/mtime preserves throughput but adds staleness of one poll interval.
+
+**I2. Direct-key discovery embeds raw provider credentials in cache keys and error logs** — **VERIFIED** (downstream log exposure **INFERRED**)
+- Evidence: `src/core/factory.ts:27` (`cacheKey = '${provider}:${JSON.stringify(config[provider])}'` includes `apiKey`); `factory.ts:84-87` (`console.error('Error listing models for ${provider}:', error)` logs raw `Error` objects); `src/core/providers/gemini.ts:14` (key embedded in request URL `${base}/models?key=${apiKey}`, so fetch errors/stack traces can include it); `src/core/cache.ts:7,21-26` stores that secret-bearing key in a process-global `Map` (`cache.ts:38`).
+- Impact: secrets can reach host application stdout/log aggregation or crash reports, contradicting `CONTEXT.md:22-23` (credential boundary); ADR-0001:20 already notes the inferred consequence.
+- Effort: Low–Medium. Trade-off: hashing/salting the cache key avoids plaintext secrets in memory but still requires redacting `console.error`/URLs; removing logging entirely hurts debuggability, so structured redaction is preferable.
+
+### Medium-High
+
+**I3. Missing keyring entry silently forwards an unauthenticated upstream request instead of failing locally** — **VERIFIED** (operational impact **INFERRED**)
+- Evidence: `src/gateway/service.ts:56-57` (`const apiKey = await credentials.get(...); return { ..., apiKey: apiKey ?? undefined }`); `src/gateway/index.ts:141` (`if (route.apiKey) upstreamHeaders.set('authorization', ...)`); `src/gateway/index.ts:127-132` (only *thrown* credential-store errors map to 503 `'Wise credential store unavailable'`); `src/cli.ts:186-197` (`key status` calls `credentialStore.get` without catch, so one keyring error aborts the whole status command).
+- Impact: when a provider key is missing or deleted (`wise key remove`), the gateway still calls the upstream and returns the upstream's 401/403 through `gateway/index.ts:157-163`, giving app operators no local signal that Wise's Keychain entry is missing; conversely a keyring outage makes `wise key status` fail ungracefully.
+- Effort: Low. Trade-off: returning 503 on `apiKey === null` makes misconfiguration explicit but means routes whose upstream genuinely needs no key must be modeled explicitly (e.g. `credentialAccount: ''` or a `requiresCredential` flag).
+
+**I4. Admin-configured `route.baseURL` is not re-validated at runtime; no egress allow-list, though redirects are blocked** — **VERIFIED** (SSRF/credential-exfiltration impact **INFERRED**, requires config-write or keyring compromise)
+- Evidence: `src/gateway/config.ts:27-42` (`readWiseConfig` validates only `version === 2` and that `routes`/`appTokens` are objects); `src/gateway/config.ts:92-98` (`validateBaseURL` permits any `http:`/`https:` host including loopback, RFC1918 and link-local metadata addresses; called only by CLI `route set` at `src/cli.ts:204`); `src/gateway/index.ts:137-151` (concatenates `/chat/completions` onto caller-supplied `route.baseURL` and sends `route.apiKey` as Bearer; `redirect: 'error'` at `:150`); `src/gateway/index.ts:72-74` (`resolveRoute` option can return any baseURL); `src/gateway/service.ts:76` (builds `Request` URL from untrusted `incoming.headers.host`).
+- Impact: `redirect: 'error'` verifiedly blocks redirect-based SSRF, but if `gateway.json` is edited or a custom `resolveRoute` is supplied, provider secrets can be sent to an arbitrary HTTP or internal endpoint; plaintext `http:` is accepted, exposing the Bearer key on the wire. This is a deliberate admin-trust boundary in `docs/gateway-architecture.md:9-11`, not a client-reachable hole, but lacks defense-in-depth.
+- Effort: Medium. Trade-off: an egress allow-list / HTTPS-only policy reduces SSRF and cleartext credential leakage but breaks local Ollama/oMLX and private-IP OpenAI-compatible upstreams documented in `docs/gateway-architecture.md:10`; make it opt-in per route or enforce HTTPS only for non-loopback hosts.
+
+**I5. CLI config mutations race on read-modify-write and atomic writes lack durability guarantees** — **VERIFIED** (lost-update/durability impact **INFERRED**)
+- Evidence: `src/cli.ts:206-208`, `:222-225`, `:231-239`, `:245-248` (all `readWiseConfig()` → mutate → `writeWiseConfig()` with no lock, CAS or file-version check); `src/gateway/config.ts:44-52` (`mkdir`/`chmod 0700`, temp `${path}.${process.pid}.tmp` with `0600`, `rename`; no `fsync` on temp file or parent directory); `config.ts:27-40` (shallow validation: malformed `appTokens[id].hash` or `routes[id]` shapes pass and later throw inside `matchingApp` at `config.ts:63-67`, which `service.ts:83-90` misreports as 400 `'Invalid request'`).
+- Impact: concurrent CLI commands (e.g. two `route set` or `app-token create` invocations, or CLI during LaunchAgent operation) can silently overwrite each other's changes; power loss shortly after `rename` can leave an empty/corrupt `gateway.json`.
+- Effort: Medium. Trade-off: file locking (`flock`/lockfile) and `fsync` add syscalls and platform-specific code; deep schema validation (Zod is already a runtime dependency, `package.json:86`) adds startup cost but makes corrupt config fail fast with a clear 503 instead of a 400.
+
+**I6. Streaming response/drain handling can hang or leak upstream streams on client disconnect** — **VERIFIED** (resource leak **INFERRED** under network failure)
+- Evidence: `src/gateway/service.ts:24-41` (`sendResponse` calls `target.write` and awaits `target.once('drain', resolve)` with no error/close listener; `finally` calls `reader.releaseLock()` but never `reader.cancel()` on failure); `service.ts:63-67` (`outgoing.on('close', ...)` aborts `abortController` only if `!outgoing.writableEnded`); `service.ts:83-90` (catch destroys socket if headers sent, otherwise maps any non-`10 MiB` error to 400 via brittle `message.includes('10 MiB')` string match from `:13`).
+- Impact: a client disconnect during a stalled `drain` can leave an unresolved promise and an uncancelled upstream `ReadableStream`; unrelated keyring/filesystem errors in the request path are reported to clients as 400 `'Invalid request'`.
+- Effort: Medium. Trade-off: cancelling the reader and racing `drain` against `close`/`error` adds complexity but prevents leaked upstream connections; typed error classes instead of string matching make 413/400/500 mapping explicit.
+
+**I7. Large untested surface: CLI, credential store, React UI, and gateway error/concurrency paths** — **VERIFIED**
+- Evidence: only 8 test files exist (`src/core/cache.test.ts`, `factory.test.ts`, `providers/base-url.test.ts`, `providers/ollama.test.ts`, `src/gateway/config.test.ts:1-40`, `index.test.ts:1-128`, `service.test.ts:1-62`); zero tests for `src/cli.ts` (303 lines), `src/gateway/credential-store.ts`, `src/react/*.tsx`, `createAIModel` dispatch (`src/core/factory.ts:108-161`), 10 MiB cap (`service.ts:6-22`), 413/503/404 responses, config reload, abort/drain, or concurrent requests. `git show --stat 45dbe05` confirms 1,596 added lines (including 303 CLI lines) landed with 230 lines of gateway tests.
+- Impact: regressions in secret entry, LaunchAgent installation, token revocation and streaming backpressure are invisible to CI (`.github/workflows/release.yml:29-44` runs only `lint`, `test`, `build`).
+- Effort: Medium–High. Trade-off: mocking `@napi-rs/keyring` and `launchctl` is mechanical but only tests adapter behavior, not real macOS Keychain/GUI-domain access (which `docs/gateway-architecture.md:34` flags as needing live verification on Aristotele).
+
+**I8. Release/version and documentation drift across `package.json`, `CHANGELOG.md`, `CONTEXT.md` and `docs/gateway-architecture.md`** — **VERIFIED** (from files + `git log`/`git show`)
+- Evidence: `package.json:3` is `2.2.0`, manually bumped in `45dbe05` while `CHANGELOG.md:1-6` has only `# Unreleased` entries; earlier releases `1c88866` (`2.1.0`) and `3fdd40a` (`2.0.0`) were semantic-release commits, so release authority is mixed; `CONTEXT.md:7` and ADR-0006:13 claim sourcemaps across targets but `git show 09100ed -- tsup.config.ts` and current `tsup.config.ts:11` set `sourcemap: true` only on the root entry; `docs/gateway-architecture.md:34-35` says the slice "does not claim ... model discovery" although `/models` and `listWiseGatewayModels` are implemented (`src/gateway/index.ts:19-37,106-109`) — route-ID discovery exists, upstream catalog discovery does not; `CHANGELOG.md:16-26` and `:41-52` duplicate `# 2.0.0` with different compare bases (§1).
+- Impact: consumers and operators cannot tell which version actually includes the gateway, sourcemaps, or breaking changes; `semantic-release` on `main` will derive the next version from commit messages rather than the manual 2.2.0 bump.
+- Effort: Low. Trade-off: aligning docs and enabling sourcemaps on all five tsup targets increases published artifact size slightly.
+
+### Medium / Low
+
+**I9. `TTLCache` is unbounded and expired entries are only purged on read** — **VERIFIED** (memory-growth impact **INFERRED** under many distinct credentials/configs)
+- Evidence: `src/core/cache.ts:6-26` (`Map` with no max size or sweep; `get` deletes only the accessed expired key at `:13-16`); `src/core/cache.ts:38` (single process-global `modelCache`); `src/core/factory.ts:27,89-91` (keys include full `ProviderConfig` JSON and are cached 5 min by default).
+- Impact: a long-lived host app rotating keys or cycling many `baseUrl`/`extraBody` combinations accumulates dead entries until `get` hits them; secret strings remain resident in heap for the TTL.
+- Effort: Low. Trade-off: a max-entry bound with LRU eviction or periodic sweep adds bookkeeping and can cause extra discovery calls under high cardinality.
+
+**I10. App-token authentication is O(N) SHA-256 per request with no rate limiting, expiry or rotation metadata** — **VERIFIED** (brute-force/operational impact **INFERRED**)
+- Evidence: `src/gateway/config.ts:62-82` (`matchingApp` hashes the token and linearly scans `config.appTokens`, using `timingSafeEqual` with a length check at `:66`); `src/gateway/index.ts:98` (`authenticate`), `:107` (`listRoutes`), `:124` (`authorizeRoute`) each call it again, so a single completion request performs up to three full scans; `WiseGatewayConfig.appTokens` (`config.ts:16`) stores only `{ hash, routes }`; `src/gateway/index.ts:95-104` (401 on failure with no throttle or backoff).
+- Impact: latency grows linearly with app count; compromised tokens have no expiry or last-used audit signal and must be manually revoked via `cli.ts:243-251`. `timingSafeEqual` avoids length-oracle exceptions (verified).
+- Effort: Low–Medium. Trade-off: a `Map` indexed by SHA-256 digest gives O(1) lookup but must be rebuilt on config reload; rate limiting needs shared state across LaunchAgent restarts to be effective.
+
+**I11. Generic gateway handler makes route authorization optional and uses suffix path matching** — **VERIFIED** (embedder risk **INFERRED**)
+- Evidence: `src/gateway/index.ts:72` (`authorizeRoute?` optional), `:124-126` (only enforced when supplied), `:86-93` (`url.pathname.endsWith('/healthz'|'/models'|'/chat/completions')`, so `/anything/healthz` is unauthenticated and `/foo/models` is accepted), `:95` (`authorization?.replace(/^Bearer\s+/i, '')` passes non-Bearer values through to `authenticate`).
+- Impact: the shipped Node service is safe because `src/gateway/service.ts:49-52` always supplies `authorizeRoute`, and `config.ts:74-77` enforces the allow-list; third-party callers of `@gi4nks/wise/gateway`'s `createWiseGatewayHandler` can accidentally ship an endpoint where any authenticated token reaches any `resolveRoute` ID.
+- Effort: Low. Trade-off: making `authorizeRoute` required and paths exact (`/v1/...` or `/healthz` with optional prefix) is a breaking API change for embedders, mitigated by a major/minor release note.
+
+**I12. CLI/LaunchAgent lifecycle gaps and unvalidated startup options** — **VERIFIED**
+- Evidence: `src/cli.ts:259-261` (`server.close()` on SIGINT/SIGTERM with no timeout; waits for all in-flight streaming connections); `cli.ts:155-161` (bootout failure swallowed, bootstrap/kickstart error leaves plist written on disk); `cli.ts:272-281` (`service uninstall` removes plist only, leaving `~/Library/Logs/wise-gateway*.log` configured at `:140-141` and not stopping a manually started `gateway start`); `cli.ts:22-44` (`--target` recognized only as `cliArgs[0]`, and `cliArgs.splice(0,2)[1]` yields `undefined` → `Unknown target "undefined"` when the value is omitted); `src/gateway/service.ts:103-104` (`WISE_GATEWAY_HOST`/`WISE_GATEWAY_PORT` env values are not validated when calling `startWiseGateway` directly, unlike CLI `cli.ts:253-255` and `:265-268`).
+- Impact: graceful shutdown can hang during long streams; repeated `service install` failures leave stale plists; uninstall leaves plaintext log files; invalid env port crashes with a raw `RangeError`.
+- Effort: Low–Medium. Trade-off: forced socket termination after a drain deadline causes abrupt upstream disconnects; stricter arg parsing is straightforward but changes CLI error text.
+
+**I13. Undocumented architectural decisions not yet captured in an ADR** — **VERIFIED** (absence of ADRs from `docs/adr/0001..0006`; need for ADR **INFERRED**)
+- Evidence (§1): gateway client `/v1` baseURL convention (`src/gateway/index.ts:24,52,137`, `README.md:30`); React `initialConfig` snapshot semantics and `eslint-disable-next-line react-hooks/set-state-in-effect` (`src/react/WiseProvider.tsx:32,60-64`); Ollama dual `extraBody` injection and non-forced `think:false` (`src/core/factory.ts:125-134`); hardcoded Italian UI strings + DaisyUI dependency (`ModelSelector.tsx:38,45,61`, `ProviderKeyConfig.tsx:285`); legacy browser-visible `ProviderKeyConfig` deprecation seam (`src/react/index.ts:3`, `CONTEXT.md:10`, `README.md:5,92`); local flow workflow guardrails (`.flow.toml:1-45`).
+- Impact: future contributors can change these implicit contracts (e.g. normalizing `/v1`, making `WiseProvider` reactive to prop changes, defaulting `think:false`) and break downstream apps silently.
+- Effort: Low. Trade-off: documenting adds no runtime cost but creates maintenance obligations for ADR status updates.
+
+## 5. High-value improvement opportunities
+
+Prioritized by security/operational leverage vs. cost; no generic refactors.
+
+| # | Opportunity (evidence anchor) | Impact | Effort | Trade-off |
+|---|---|---|---|---|
+| 1 | **Live config reload + explicit revocation for the gateway** (I1): watch/reload `gateway.json` safely on mtime/`SIGHUP` or per-request with atomic immutable snapshot; add regression tests for `app-token revoke`, `route remove`, `key remove` on a running server (`service.ts:49-58,101-102`) | High — revoked tokens/routes become effective without manual restart; closes a real security-control gap | Medium | Per-request disk I/O or mtime polling complexity; must fail closed (keep last valid config or 503) on corrupt writes |
+| 2 | **Credential-store failure semantics + secret hygiene** (I2, I3, I9): return 503 when a route's key resolves to `null`; hash cache keys and redact `console.error`/URL query secrets; bound `TTLCache` size (`factory.ts:27,85`, `gemini.ts:14`, `service.ts:56-57`) | High — turns silent upstream 401s into explicit host misconfiguration signals and stops key leakage into logs | Low–Medium | Routes to keyless upstreams need an explicit opt-out; cache eviction may trigger extra discovery calls |
+| 3 | **Harden gateway ingress/egress and streaming lifecycle** (I4, I6, I10, I11): make `authorizeRoute` required, exact path matching, O(1) hash-indexed token lookup, typed 400/413/503 errors, `reader.cancel()` + `drain` race against `close`/`error`, opt-in egress/HTTPS policy for routes (`gateway/index.ts:86-151`, `service.ts:24-41`, `config.ts:62-82`) | Medium-High — closes embedder auth gaps, prevents stream hangs and limits credential exfiltration surface | Medium | Stricter handler API and HTTPS-only policy can break local Ollama/oMLX or third-party embedders; ship as a versioned option |
+| 4 | **CLI/config concurrency, durability and lifecycle** (I5, I12): lock read-modify-write, `fsync` before rename, deep-validate `gateway.json` with Zod, add shutdown drain deadline and uninstall cleanup (`config.ts:27-52`, `cli.ts:155-163,206-248,259-261,272-281`) | Medium — eliminates lost CLI updates and hang-on-shutdown | Medium | Platform-specific locking/fsync code; forced shutdown may truncate in-flight streams |
+| 5 | **Fill test gaps and close documentation/release drift** (I7, I8, I13): CLI/keyring adapter/React/error-path tests, manual Mac+Aristotele Keychain check, unify CHANGELOG + sourcemaps across all tsup entries, add ADRs for the undocumented contracts | Medium — makes CI a real gate for the gateway and restores trustworthy release notes | Medium–High | More CI time and test doubles; all-target sourcemaps slightly enlarge npm artifacts |
+
+### Ready-to-run `flow` prompt blocks
+
+**P1 — Live config reload (top priority, addresses I1/I5):**
+
+```text
+flow "T1 — Reload gateway.json in the running Wise gateway without restart and verify revocation.
+Scope: src/gateway/service.ts, src/gateway/config.ts, src/gateway/service.test.ts; do NOT change the public @gi4nks/wise/gateway client API.
+Implement an immutable config snapshot per request refreshed when the config file's mtime/size/inode changes (or on SIGHUP), with deep validation of routes and appTokens; on a corrupt/unreadable config, fail closed with 503 and keep serving the last valid snapshot only if explicitly designed, never widen auth.
+Cover with tests: revoked app token returns 401 after config rewrite, removed route returns 404/403, new route+token become usable, and invalid JSON does not grant access.
+Verify: npm run lint && npm test && npm run build, then git diff --name-only." --bump patch -y
+```
+
+**P2 — Explicit credential-store failure + secret hygiene (addresses I2/I3/I9):**
+
+```text
+flow "T1 — Make missing Wise provider credentials an explicit local 503 and remove secrets from core discovery cache keys/logs.
+Scope: src/gateway/service.ts, src/gateway/index.ts, src/core/factory.ts, src/core/cache.ts, src/core/providers/gemini.ts, and their tests.
+When credentials.get returns null for a route, return 503 'Wise provider credential unavailable' instead of forwarding without Authorization; keep thrown keyring errors mapped to 503. Hash/normalize the listModels cache key so apiKey strings are not stored verbatim, redact query-string keys and error objects in console.error, and add a bounded max-entry policy to TTLCache.
+Cover with tests: missing key => 503 with no upstream fetch, keyring throw => 503, cache key does not contain plaintext apiKey, cache evicts at capacity.
+Verify: npm run lint && npm test && npm run build, then git diff --name-only." --bump patch -y
+```
+
+**P3 — Streaming lifecycle and CLI/config hardening (addresses I4/I6/I12):**
+
+```text
+flow "T1 — Harden Wise gateway streaming shutdown, error mapping, and CLI config write/teardown.
+Scope: src/gateway/service.ts, src/gateway/index.ts, src/gateway/config.ts, src/cli.ts, and gateway tests.
+Cancel the upstream ReadableStream when sendResponse fails or the client disconnects; race 'drain' against 'close'/'error'; replace '10 MiB' string matching with typed errors for 400/413/503. Make authorizeRoute required in createWiseGatewayHandler and use exact path checks. Add fsync before rename in writeWiseConfig and a drain deadline on SIGINT/SIGTERM in 'wise gateway start'.
+Cover with tests: oversized body => 413, client abort cancels upstream, handler without authorizeRoute is rejected at compile/test time, graceful shutdown completes with an open stream.
+Verify: npm run lint && npm test && npm run build, then git diff --name-only." --bump patch -y
+```
+
+## 6. Verification
+
+- Scope audit: this task is read-only with respect to application code; the only edited deliverable is `docs/architecture-review-2026-12-26.md` (plus flow-managed `PLAN.md`/`PROGRESS.md`).
+- Checked with `git diff --name-only` and `git status --short`: no changes under `src/`, `package.json`, `tsup.config.ts`, `tsconfig.json`, `CONTEXT.md`, `docs/adr/` or `docs/specs/`.
+- `flow complete --bump patch -y` will archive the spec, commit the report, merge, and push to `origin` and `gitea`; no deploy performed.
