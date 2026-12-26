@@ -23,6 +23,10 @@
 * **core:** hash and normalize cache keys, bound `TTLCache` with LRU eviction, and redact API keys and Bearer tokens from discovery error logs
 * **cli:** make `key status` resilient to individual keyring errors
 
+## [2.2.3] - 2026-12-26
+
+- Release v2.2.3
+
 ## [2.2.2] - 2026-12-26
 
 - Release v2.2.2
