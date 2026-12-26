@@ -19,6 +19,7 @@ describe('Wise gateway service', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     if (server?.listening) {
       server.close();
       server.closeAllConnections();
@@ -415,5 +416,20 @@ describe('Wise gateway service', () => {
     await closed;
     resolveUpstream?.(new Response('data: [DONE]\n', { headers: { 'content-type': 'text/event-stream' } }));
     await pending;
+  });
+
+  it('rejects invalid WISE_GATEWAY_HOST and WISE_GATEWAY_PORT environment values', async () => {
+    vi.stubEnv('WISE_GATEWAY_HOST', 'bad host');
+    await expect(startWiseGateway({ configPath, credentials: mockCredentials() }))
+      .rejects.toThrow(/WISE_GATEWAY_HOST must be an IP address or simple hostname/);
+
+    vi.stubEnv('WISE_GATEWAY_HOST', '127.0.0.1');
+    vi.stubEnv('WISE_GATEWAY_PORT', '70000');
+    await expect(startWiseGateway({ configPath, credentials: mockCredentials() }))
+      .rejects.toThrow(/WISE_GATEWAY_PORT must be an integer between 1 and 65535/);
+
+    vi.stubEnv('WISE_GATEWAY_PORT', 'abc');
+    await expect(startWiseGateway({ configPath, credentials: mockCredentials() }))
+      .rejects.toThrow(/WISE_GATEWAY_PORT must be an integer between 1 and 65535/);
   });
 });

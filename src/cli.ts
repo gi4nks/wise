@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { chmod, mkdir, open, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { stdin, stdout } from 'node:process';
@@ -16,10 +16,11 @@ import {
   writeWiseConfig,
   type WiseGatewayConfig,
 } from './gateway/config.js';
-import { startWiseGateway } from './gateway/service.js';
+import { parseWiseGatewayHost, parseWiseGatewayPort, startWiseGateway } from './gateway/service.js';
 
 const LOCK_STALE_MS = 30_000;
 const LOCK_RETRY_MS = 10;
+const SHUTDOWN_DRAIN_MS = 5_000;
 const inProcessLocks = new Map<string, Promise<void>>();
 
 /** Raised for invalid CLI arguments or usage; the entry point prints full usage and exits 2. */
@@ -151,6 +152,12 @@ export interface RunCliOptions {
   delegate?: (target: string, args: readonly string[]) => boolean;
   /** Injectable secret prompt for deterministic tests. */
   promptSecret?: () => Promise<string>;
+  /** Grace period for in-flight requests on SIGINT/SIGTERM before connections are closed. */
+  shutdownTimeoutMs?: number;
+  /** Injectable home directory for LaunchAgent and log paths in tests. */
+  homeDir?: string;
+  /** Injectable platform for service commands in tests. */
+  platform?: NodeJS.Platform;
 }
 
 function delegateToTarget(
@@ -240,8 +247,24 @@ function option(args: string[], name: string, fallback: string): string {
   return requireValue(args[index + 1], name);
 }
 
-function launchAgentPath(): string {
-  return join(homedir(), 'Library', 'LaunchAgents', 'com.gi4nks.wise.gateway.plist');
+function launchAgentPath(homeDir = homedir()): string {
+  return join(homeDir, 'Library', 'LaunchAgents', 'com.gi4nks.wise.gateway.plist');
+}
+
+function launchLogsDir(homeDir = homedir()): string {
+  return join(homeDir, 'Library', 'Logs');
+}
+
+async function removeGatewayLogs(logsDir: string): Promise<void> {
+  const entries = await readdir(logsDir).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  });
+  await Promise.all(entries
+    .filter((name) => /^wise-gateway.*\.log$/.test(name))
+    .map((name) => unlink(join(logsDir, name)).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    })));
 }
 
 function escapeXML(value: string): string {
@@ -261,12 +284,14 @@ async function installService(
   port: number,
   write: (text: string) => void,
   spawn: typeof spawnSync,
+  homeDir: string,
+  platform: NodeJS.Platform,
 ): Promise<void> {
-  if (process.platform !== 'darwin') throw new Error('The service installer currently supports macOS launchd hosts.');
+  if (platform !== 'darwin') throw new Error('The service installer currently supports macOS launchd hosts.');
   const uid = process.getuid?.();
   if (uid === undefined) throw new Error('Could not determine the current macOS user ID.');
-  const path = launchAgentPath();
-  const logs = join(homedir(), 'Library', 'Logs');
+  const path = launchAgentPath(homeDir);
+  const logs = launchLogsDir(homeDir);
   const args = [process.execPath, realpathSync(process.argv[1]!), 'gateway', 'start', '--host', host, '--port', String(port)];
   const argumentsXML = args.map((value) => `<string>${escapeXML(value)}</string>`).join('\n      ');
   const plist = `<?xml version="1.0" encoding="UTF-8"?>
@@ -291,7 +316,10 @@ async function installService(
     launchctl(spawn, 'bootstrap', `gui/${uid}`, path);
     launchctl(spawn, 'kickstart', '-k', `gui/${uid}/com.gi4nks.wise.gateway`);
   } catch (error) {
-    throw new Error(`LaunchAgent written to ${path}, but launchd could not start it: ${(error as Error).message}`);
+    // Never leave a stale plist behind that launchd would keep retrying on boot.
+    await unlink(path).catch(() => {});
+    try { launchctl(spawn, 'bootout', `gui/${uid}/com.gi4nks.wise.gateway`); } catch { /* not loaded */ }
+    throw new Error(`LaunchAgent could not start: ${(error as Error).message}; removed stale plist ${path}.`);
   }
   write(`Wise gateway LaunchAgent installed for UID ${uid}; bound to ${host}:${port}.\n`);
 }
@@ -307,6 +335,9 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
   const promptForSecret = options.promptSecret ?? promptSecret;
   const delegate = options.delegate ?? ((target: string, args: readonly string[]) => delegateToTarget(target, args, env, spawn));
   const start = options.startGateway ?? startWiseGateway;
+  const homeDir = options.homeDir ?? homedir();
+  const platform = options.platform ?? process.platform;
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? SHUTDOWN_DRAIN_MS;
   const { target, remaining } = parseTarget(argv, env);
   const [command, subcommand, ...args] = remaining;
 
@@ -338,8 +369,14 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
     ])).values()];
     if (references.length === 0) write('No provider keys are referenced by routes.\n');
     for (const item of references) {
-      const exists = await credentials.get(item.provider, item.account);
-      write(`${item.provider}/${item.account}: ${exists ? 'configured' : 'missing'}\n`);
+      let status: string;
+      try {
+        const exists = await credentials.get(item.provider, item.account);
+        status = exists ? 'configured' : 'missing';
+      } catch (error) {
+        status = `unavailable (${(error as Error).message})`;
+      }
+      write(`${item.provider}/${item.account}: ${status}\n`);
     }
     return;
   }
@@ -398,34 +435,40 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
     return;
   }
   if (command === 'gateway' && subcommand === 'start') {
-    const host = option(args, '--host', '127.0.0.1');
-    const port = Number(option(args, '--port', '3917'));
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Port must be between 1 and 65535.');
-    const server = await start({ host, port });
+    const host = parseWiseGatewayHost(option(args, '--host', '127.0.0.1'), 'Host');
+    const port = parseWiseGatewayPort(option(args, '--port', '3917'), 'Port');
+    const server = await start({ host, port, shutdownTimeoutMs });
     const address = server.address();
     write(`Wise gateway listening on ${typeof address === 'object' && address ? `${address.address}:${address.port}` : address}\n`);
-    const stop = () => server.close(() => process.exit(0));
+    const stop = () => {
+      const deadline = setTimeout(() => server.closeAllConnections(), shutdownTimeoutMs);
+      deadline.unref?.();
+      server.close(() => clearTimeout(deadline));
+    };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
+    server.once('close', () => {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+    });
     return;
   }
   if (command === 'service' && subcommand === 'install') {
-    const host = option(args, '--host', '127.0.0.1');
-    if (!/^[a-zA-Z0-9.:_%+-]+$/.test(host)) throw new Error('Host must be an IP address or simple hostname.');
-    const port = Number(option(args, '--port', '3917'));
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Port must be between 1 and 65535.');
-    await installService(host, port, write, spawn);
+    const host = parseWiseGatewayHost(option(args, '--host', '127.0.0.1'), 'Host');
+    const port = parseWiseGatewayPort(option(args, '--port', '3917'), 'Port');
+    await installService(host, port, write, spawn, homeDir, platform);
     return;
   }
   if (command === 'service' && subcommand === 'uninstall') {
-    if (process.platform !== 'darwin') throw new Error('The service installer currently supports macOS launchd hosts.');
+    if (platform !== 'darwin') throw new Error('The service installer currently supports macOS launchd hosts.');
     const uid = process.getuid?.();
     if (uid === undefined) throw new Error('Could not determine the current macOS user ID.');
     try { launchctl(spawn, 'bootout', `gui/${uid}/com.gi4nks.wise.gateway`); } catch { /* not loaded */ }
-    await unlink(launchAgentPath()).catch((error: unknown) => {
+    await unlink(launchAgentPath(homeDir)).catch((error: unknown) => {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     });
-    write('Wise gateway LaunchAgent removed.\n');
+    await removeGatewayLogs(launchLogsDir(homeDir));
+    write('Wise gateway LaunchAgent and logs removed.\n');
     return;
   }
   if (command === '--help' || command === '-h' || subcommand === '--help' || subcommand === '-h') {

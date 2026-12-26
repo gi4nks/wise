@@ -21,6 +21,24 @@ const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 const UNRESTRICTED_EGRESS = { httpsOnly: false, allowLoopback: true, allowPrivateHosts: true } as const;
 
+/** Validates a bind host from the CLI or environment before handing it to `server.listen`. */
+export function parseWiseGatewayHost(value: string, name = 'Host'): string {
+  if (!value.trim() || !/^[a-zA-Z0-9.:_%+-]+$/.test(value)) {
+    throw new Error(`${name} must be an IP address or simple hostname.`);
+  }
+  return value;
+}
+
+/** Validates a TCP port; `allowZero` permits ephemeral port `0` for tests. */
+export function parseWiseGatewayPort(value: string | number, name = 'Port', allowZero = false): number {
+  const port = typeof value === 'number' ? value : Number(value);
+  const min = allowZero ? 0 : 1;
+  if ((typeof value === 'string' && !value.trim()) || !Number.isInteger(port) || port < min || port > 65535) {
+    throw new Error(`${name} must be an integer between ${min} and 65535.`);
+  }
+  return port;
+}
+
 function readRequestBody(request: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -235,8 +253,13 @@ export async function startWiseGateway(options: {
     credentials: options.credentials,
     fetch: options.fetch,
   });
-  const host = options.host ?? process.env.WISE_GATEWAY_HOST ?? '127.0.0.1';
-  const port = options.port ?? Number(process.env.WISE_GATEWAY_PORT ?? '3917');
+  const host = parseWiseGatewayHost(
+    options.host ?? process.env.WISE_GATEWAY_HOST ?? '127.0.0.1',
+    'WISE_GATEWAY_HOST',
+  );
+  const port = options.port !== undefined
+    ? parseWiseGatewayPort(options.port, 'Port', true)
+    : parseWiseGatewayPort(process.env.WISE_GATEWAY_PORT ?? '3917', 'WISE_GATEWAY_PORT');
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {

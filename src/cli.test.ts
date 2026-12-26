@@ -1,4 +1,6 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -138,6 +140,101 @@ describe('Wise CLI', () => {
         body: JSON.stringify({ model: 'writing', messages: [] }),
       });
       expect(completion.status).toBe(503);
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  it('keeps key status working when one keyring lookup fails', async () => {
+    await writeFile(configPath, JSON.stringify({
+      version: 2,
+      routes: {
+        writing: { provider: 'openrouter', model: 'm', baseURL: 'https://api.example/v1', credentialAccount: 'primary' },
+        drafting: { provider: 'anthropic', model: 'm', baseURL: 'https://api.example/v1', credentialAccount: 'default' },
+      },
+      appTokens: {},
+    }));
+    const credentials = {
+      get: vi.fn<CredentialStore['get']>().mockImplementation(async (provider) => {
+        if (provider === 'openrouter') throw new Error('keyring locked');
+        return 'secret';
+      }),
+      set: vi.fn<CredentialStore['set']>(),
+      delete: vi.fn<CredentialStore['delete']>(),
+    } as CredentialStore;
+
+    await cli(['key', 'status'], { credentials });
+    expect(output.join('')).toContain('openrouter/primary: unavailable (keyring locked)\n');
+    expect(output.join('')).toContain('anthropic/default: configured\n');
+  });
+
+  it('removes a stale LaunchAgent plist when launchctl fails during service install', async () => {
+    const homeDir = join(directory, 'home');
+    const launchAgents = join(homeDir, 'Library', 'LaunchAgents');
+    await mkdir(launchAgents, { recursive: true });
+    const plist = join(launchAgents, 'com.gi4nks.wise.gateway.plist');
+    const spawn = vi.fn<typeof spawnSync>().mockImplementation((_command, args) => ({
+      status: String(args?.[0]) === 'bootstrap' ? 1 : 0,
+      stderr: String(args?.[0]) === 'bootstrap' ? 'Bootstrap failed: 5' : '',
+      stdout: '',
+      error: undefined,
+    } as ReturnType<typeof spawnSync>));
+
+    await expect(cli(['service', 'install'], { platform: 'darwin', homeDir, spawn }))
+      .rejects.toThrow(/LaunchAgent could not start.*Bootstrap failed: 5/);
+    await expect(stat(plist)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(spawn).toHaveBeenCalledWith('/bin/launchctl', expect.arrayContaining(['bootstrap']), expect.anything());
+  });
+
+  it('removes gateway logs and plist on service uninstall with mocked launchctl', async () => {
+    const homeDir = join(directory, 'home');
+    const launchAgents = join(homeDir, 'Library', 'LaunchAgents');
+    const logs = join(homeDir, 'Library', 'Logs');
+    await mkdir(launchAgents, { recursive: true });
+    await mkdir(logs, { recursive: true });
+    const plist = join(launchAgents, 'com.gi4nks.wise.gateway.plist');
+    await writeFile(plist, '<plist/>');
+    await writeFile(join(logs, 'wise-gateway.log'), 'out');
+    await writeFile(join(logs, 'wise-gateway-error.log'), 'err');
+    await writeFile(join(logs, 'unrelated.log'), 'keep');
+    const spawn = vi.fn<typeof spawnSync>().mockReturnValue({
+      status: 0, stderr: '', stdout: '', error: undefined,
+    } as ReturnType<typeof spawnSync>);
+
+    await cli(['service', 'uninstall'], { platform: 'darwin', homeDir, spawn });
+    expect(spawn).toHaveBeenCalledWith('/bin/launchctl', expect.arrayContaining(['bootout']), expect.anything());
+    await expect(stat(plist)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(join(logs, 'wise-gateway.log'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(join(logs, 'wise-gateway-error.log'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(join(logs, 'unrelated.log'), 'utf8')).toBe('keep');
+  });
+
+  it('closes hung connections after the shutdown drain deadline on SIGINT', async () => {
+    const server = createServer((request, response) => {
+      if (request.url === '/ready') {
+        response.writeHead(200).end('ok');
+        return;
+      }
+      // Deliberately leave the request open until closeAllConnections forces it shut.
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Server did not bind to a TCP port.');
+    const origin = `http://127.0.0.1:${address.port}`;
+
+    try {
+      await cli(['gateway', 'start', '--host', '127.0.0.1'], {
+        shutdownTimeoutMs: 30,
+        startGateway: vi.fn(async () => server),
+      });
+      expect((await fetch(`${origin}/ready`)).status).toBe(200);
+      const hanging = fetch(`${origin}/hang`).catch(() => undefined);
+      const closed = once(server, 'close');
+      process.emit('SIGINT');
+      await closed;
+      await hanging;
     } finally {
       server.close();
       server.closeAllConnections();
