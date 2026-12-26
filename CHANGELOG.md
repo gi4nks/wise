@@ -1,3 +1,12 @@
+# [2.2.0](https://github.com/gi4nks/wise/compare/v2.1.0...v2.2.0) (2026-12-26)
+
+
+### Features
+
+* commit pending gateway, ollama provider and docs updates ([45dbe05](https://github.com/gi4nks/wise/commit/45dbe059066144f1cafd1e8fa946c72ca6610f29))
+* **flow:** T1 — Read `CONTEXT.md`, `AGENTS.md` (if present), `README.md`, `CHANGELOG.md`, `.flow.toml`, `package.json`, `tsup.config.ts`, `tsconfig.json`, `.github/workflows/release.yml`, `Makefile`, `docs/gateway-migration.md`, all ADRs `docs/adr/0001..0006`, and `src/core/*` + `src/react/*`; write sections 1–3 of `docs/architecture-review-2026-12-26.md` (Context & ADR alignment table with aligned / partially violated / obsolete / undocumented flags, architecture map for core/React/entry points, and verified strengths) ([7813956](https://github.com/gi4nks/wise/commit/7813956fc3faad8ca0b3895386d34e02e49cd3e3))
+* **flow:** T2 — Read `src/gateway/*`, `src/cli.ts`, all `*.test.ts`, `docs/gateway-architecture.md`, and relevant `git log`/`git show` history; append sections 4–6 to `docs/architecture-review-2026-12-26.md` (severity-ordered issues with exact `file:line`/impact/effort/trade-off and verified-vs-inferred labels, improvement table + 2–3 ready-to-run `flow` prompt blocks, and verification block) then confirm with `git diff --name-only` / `git status --short` that only the report (and flow-managed files) changed ([c2c1e62](https://github.com/gi4nks/wise/commit/c2c1e628e3a685d4d27d5cd6b8b3e463756d440d))
+
 # Unreleased
 
 ### Features
